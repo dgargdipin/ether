@@ -18,7 +18,7 @@ import (
 // bound that: the same 32 detail titles took about 30 ms on an NVMe Mac
 // and 1-5 s on a small Docker host (#804), so background batches are
 // sized by the hold they measured.
-const backgroundWriteHold = 150 * time.Millisecond
+const backgroundWriteHold = 50 * time.Millisecond
 
 // holdSpec bounds a holdSizer: the first batch's rows and the range.
 type holdSpec struct{ start, lo, hi int }
@@ -30,7 +30,7 @@ var (
 	// Season and episode rows, with their guest-star credits.
 	seasonRowHold = holdSpec{start: 2, lo: 1, hi: detailBatchMax}
 	// Summary rows (lists, recommendations, filmographies, the fill).
-	summaryHold = holdSpec{start: 20, lo: 1, hi: syncWriteBatch}
+	summaryHold = holdSpec{start: 10, lo: 1, hi: syncWriteBatch}
 	// Pending tally deltas one fold moves.
 	tallyHold = holdSpec{start: 2000, lo: 200, hi: 20000}
 	// Queued facet values one naming batch names.

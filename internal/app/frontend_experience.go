@@ -1709,7 +1709,7 @@ type rowCacheSlot struct {
 	busy  bool
 }
 
-const homeRowCacheTTL = 15 * time.Second
+const homeRowCacheTTL = 2 * time.Minute
 
 func (s *surfaceExperience) SetPlayed(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error {
 	if err := s.Service.SetPlayed(ctx, viewer, key); err != nil {

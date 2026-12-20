@@ -468,19 +468,10 @@ func (c *Catalog) hydrateFactBatch(ctx context.Context, items []core.Title, idx 
 
 	if set&factEpisodeAirLoaded == 0 {
 		var episodes []core.RatingKey
-		if pg {
-			for _, arg := range keys {
-				key := core.RatingKey(arg.(int64))
-				if items[idx[key][0]].Type == core.TypeEpisode {
-					episodes = append(episodes, key)
-				}
-			}
-		} else {
-			for i := range items {
-				if items[i].Type == core.TypeEpisode {
-					episodes = append(episodes, items[i].Key)
-					break
-				}
+		for _, arg := range keys {
+			key := core.RatingKey(arg.(int64))
+			if items[idx[key][0]].Type == core.TypeEpisode {
+				episodes = append(episodes, key)
 			}
 		}
 		if len(episodes) > 0 {
@@ -490,10 +481,15 @@ func (c *Catalog) hydrateFactBatch(ctx context.Context, items []core.Title, idx 
 				part("t.key", "'episode_air'", stamp, "''", "''", "''", "''", "''", "''", "''",
 					`catalog_titles t`+joins+` WHERE t.type='episode' AND `+keyedWhere("t.key", episodes))
 			} else {
-				// With JSON-bound keys SQLite can prefer a type index and
-				// walk every episode. key is the rowid (INTEGER PRIMARY KEY).
+				// Filter to episode keys only so movies/shows never enter the
+				// episode air-date join. key is the rowid (INTEGER PRIMARY KEY).
+				epArgs := make([]any, len(episodes))
+				for i, ek := range episodes {
+					epArgs[i] = int64(ek)
+				}
+				keyedParts[len(parts)] = epArgs
 				part("t.key", "'episode_air'", stamp, "''", "''", "''", "''", "''", "''", "''",
-					`catalog_titles t NOT INDEXED`+joins+` WHERE t.type='episode' AND t.key IN (`+ph+`)`)
+					`catalog_titles t NOT INDEXED`+joins+` WHERE t.type='episode' AND t.key IN (`+placeholders(len(episodes))+`)`)
 			}
 		}
 	}

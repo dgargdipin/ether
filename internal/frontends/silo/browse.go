@@ -566,7 +566,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 	i.recordDeliveredRows(v, impressions)
 }
 
-const siloSectionTTL = 15 * time.Second
+const siloSectionTTL = 5 * time.Minute
 
 type siloSectionPage struct {
 	at          time.Time
