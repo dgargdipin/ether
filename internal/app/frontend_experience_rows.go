@@ -92,7 +92,7 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 	}
 	// Next Up is viewer history even when a taste model is ready. Building
 	// discovery candidates here visits dozens of unrelated catalogue windows.
-	if req.Purpose == frontend.RowNextUp {
+	if req.Placement != frontend.PlacementDetail && req.Purpose == frontend.RowNextUp {
 		limit := req.Limit
 		if limit <= 0 {
 			limit = 20
@@ -133,6 +133,9 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 		title, err := a.catalog.CachedGet(ctx, req.Item)
 		if err != nil || title == nil || !visibility.Visible(ctx, req.Viewer, title) {
 			return nil, core.ErrNotFound
+		}
+		if req.Purpose == frontend.RowNextUp {
+			return experience.DetailRows(ctx, req.Viewer, req.Item, 1, visibility, a.catalog.NextEpisode, nil, nil)
 		}
 		var postPlay func(context.Context, int) []core.PostPlayPick
 		if a.cfg.Read().Personalize.PostPlay {

@@ -5,9 +5,101 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+type directPlayPackKey struct {
+	userID  int64
+	showKey core.RatingKey
+	season  int
+}
+
+type directPlayPackEntry struct {
+	packID  string
+	release core.Release
+	at      time.Time
+}
+
+const (
+	directPlayPackTTL = 24 * time.Hour
+	directPlayPackCap = 128
+)
+
+func (m *Manager) rememberDirectPlayPack(viewer *core.User, title *core.Title, rel core.Release) {
+	if m == nil || viewer == nil || viewer.ID <= 0 || title == nil ||
+		title.Type != core.TypeEpisode || title.ShowKey == 0 || title.Season <= 0 {
+		return
+	}
+	packID := ""
+	if rel.Target != nil && rel.Target.PackID != "" {
+		packID = rel.Target.PackID
+	} else if rel.Info.FullSeason && rel.ID != "" {
+		packID = rel.ID
+	}
+	if packID == "" {
+		return
+	}
+	base := rel
+	base.ID = packID
+	base.Target = nil
+	now := time.Now()
+	if m.now != nil {
+		now = m.now()
+	}
+	key := directPlayPackKey{userID: viewer.ID, showKey: title.ShowKey, season: title.Season}
+	m.directPlayPacksMu.Lock()
+	defer m.directPlayPacksMu.Unlock()
+	if m.directPlayPacks == nil {
+		m.directPlayPacks = make(map[directPlayPackKey]directPlayPackEntry)
+	}
+	if len(m.directPlayPacks) >= directPlayPackCap {
+		for k, v := range m.directPlayPacks {
+			if now.Sub(v.at) > directPlayPackTTL {
+				delete(m.directPlayPacks, k)
+			}
+		}
+		if len(m.directPlayPacks) >= directPlayPackCap {
+			for k := range m.directPlayPacks {
+				delete(m.directPlayPacks, k)
+				break
+			}
+		}
+	}
+	m.directPlayPacks[key] = directPlayPackEntry{packID: packID, release: base, at: now}
+}
+
+func (m *Manager) directPlayPackCandidate(viewer *core.User, title *core.Title) (core.Release, bool) {
+	if m == nil || viewer == nil || viewer.ID <= 0 || title == nil ||
+		title.Type != core.TypeEpisode || title.ShowKey == 0 || title.Season <= 0 || title.Episode <= 0 {
+		return core.Release{}, false
+	}
+	now := time.Now()
+	if m.now != nil {
+		now = m.now()
+	}
+	key := directPlayPackKey{userID: viewer.ID, showKey: title.ShowKey, season: title.Season}
+	m.directPlayPacksMu.Lock()
+	entry, ok := m.directPlayPacks[key]
+	if ok && now.Sub(entry.at) > directPlayPackTTL {
+		delete(m.directPlayPacks, key)
+		ok = false
+	}
+	m.directPlayPacksMu.Unlock()
+	if !ok || entry.packID == "" {
+		return core.Release{}, false
+	}
+	target := core.ReleaseTarget{
+		Season:  title.Season,
+		Episode: title.Episode,
+		PackID:  entry.packID,
+	}
+	rel := entry.release
+	rel.Target = &target
+	rel.ID = core.TargetReleaseID(entry.packID, target)
+	return rel, true
+}
 
 // ResolveDirectPlaySource implements core.DirectPlaySourceResolver. It uses
 // the same resolver and provider source open primitives as playback, but
@@ -22,8 +114,29 @@ func (m *Manager) ResolveDirectPlaySource(ctx context.Context, req core.DirectPl
 		return core.DirectPlaySourceResult{}, core.ErrUnauthorized
 	}
 	resolveCtx := core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
-	request := core.ResolveRequest{Title: req.Title, Client: req.Caps, User: req.Viewer}
 	exact := req.ReleaseID != "" && !req.Auto
+	// Same-pack binge fast path: when Auto resolves another episode of a season
+	// whose pack already played for this viewer, target that pack directly
+	// before falling back to full Auto discovery.
+	if !exact && req.Auto {
+		if packRel, ok := m.directPlayPackCandidate(req.Viewer, req.Title); ok {
+			packCtx := core.WithExactReleaseChoice(resolveCtx, packRel)
+			packReq := core.ResolveRequest{
+				Title:         req.Title,
+				Client:        req.Caps,
+				User:          req.Viewer,
+				Prefer:        packRel.ID,
+				PreferredOnly: true,
+			}
+			if res, err := m.deps.Resolver.Resolve(packCtx, packReq); err == nil && res != nil && res.Release.ID != "" {
+				if out, openErr := m.openDirectPlayResolution(ctx, req, res); openErr == nil {
+					m.rememberDirectPlayPack(req.Viewer, req.Title, res.Release)
+					return out, nil
+				}
+			}
+		}
+	}
+	request := core.ResolveRequest{Title: req.Title, Client: req.Caps, User: req.Viewer}
 	if exact {
 		request.Prefer = req.ReleaseID
 		request.PreferredOnly = true
@@ -47,6 +160,16 @@ func (m *Manager) ResolveDirectPlaySource(ctx context.Context, req core.DirectPl
 	if core.IsAutoVersionSelector(res.Release.ID) || core.IsExplicitVersionSlotSelector(res.Release.ID) {
 		return core.DirectPlaySourceResult{}, core.ErrDirectPlayEditionUnavailable
 	}
+	out, err := m.openDirectPlayResolution(ctx, req, res)
+	if err != nil {
+		return core.DirectPlaySourceResult{}, err
+	}
+	m.rememberDirectPlayPack(req.Viewer, req.Title, res.Release)
+	return out, nil
+}
+
+func (m *Manager) openDirectPlayResolution(ctx context.Context, req core.DirectPlaySourceRequest, res *core.Resolution) (core.DirectPlaySourceResult, error) {
+	exact := req.ReleaseID != "" && !req.Auto
 	src, err := m.openResolution(ctx, res)
 	if err != nil {
 		return core.DirectPlaySourceResult{}, mapDirectPlayOpenError(ctx, err, exact)

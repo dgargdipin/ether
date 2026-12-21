@@ -1635,7 +1635,19 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 					item["file_name"] = path.Base(libpath.DistinctMediaFile(file, usedFiles))
 				}
 				if version.Display.Label != "" {
-					item["quality_label"] = quality.DistinctVersionLabel(version.Display.Label, usedLabels)
+					lbl := quality.DistinctVersionLabel(version.Display.Label, usedLabels)
+					if version.DisplayFacts != nil && version.DisplayFacts.IsPack &&
+						!strings.Contains(strings.ToLower(lbl), "pack") {
+						lbl += " · Season Pack"
+					}
+					item["quality_label"] = lbl
+				}
+				if version.DisplayFacts != nil && version.DisplayFacts.IsPack {
+					item["is_pack"] = true
+					item["pack_label"] = "Season Pack"
+					if version.DisplayFacts.PackSize > 0 {
+						item["pack_size_bytes"] = version.DisplayFacts.PackSize
+					}
 				}
 				if version.Display.ReleaseName != "" {
 					item["release_name"] = version.Display.ReleaseName
@@ -1859,11 +1871,61 @@ func (i *instance) homeCapabilities(w http.ResponseWriter, r *http.Request) {
 	}
 	reply(w, 200, map[string]any{"state": "available", "allowed": true, "section_item_limit_max": maxSectionItemLimit, "row_item_limit_max": maxSectionItemLimit, "include_items_max": maxLayoutIncludedSections, "collection_rows": true})
 }
+func (i *instance) nextEpisode(w http.ResponseWriter, r *http.Request) {
+	v, credential, err := i.viewer(r)
+	if err != nil || v == nil {
+		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	if i.host.Experience == nil {
+		http.Error(w, "Unavailable", 503)
+		return
+	}
+	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	if err != nil {
+		notFound(w)
+		return
+	}
+	rows, err := i.snapshotRows(r, frontend.RowRequest{
+		Viewer:    v,
+		Device:    device(r),
+		Placement: frontend.PlacementDetail,
+		Item:      key,
+		Purpose:   frontend.RowNextUp,
+		Limit:     1,
+	})
+	if err != nil {
+		notFound(w)
+		return
+	}
+	var next *frontend.Title
+	for _, row := range rows {
+		if titles := rowTitles(row); len(titles) > 0 {
+			t := titles[0]
+			next = &t
+			break
+		}
+	}
+	if next == nil {
+		notFound(w)
+		return
+	}
+	state := frontend.WatchStatus{}
+	if states, err := i.host.Experience.UserData(r.Context(), v, []frontend.RatingKey{next.Key}); err == nil {
+		state = states[next.Key]
+	}
+	card := i.titleDTO(r, *next, state)
+	if art := i.sectionArtwork(r, v, credential, []frontend.Title{*next}); art != nil {
+		i.paintCardArtwork(r, art[next.Key], card)
+	}
+	reply(w, 200, card)
+}
+
 func (i *instance) browseRoutes() error {
 	for _, entry := range []struct {
 		path string
 		h    http.HandlerFunc
-	}{{"/api/v2/home/capabilities", i.homeCapabilities}, {"/api/v2/user/libraries", i.views}, {"/api/v2/home/sections", i.sections}, {"/api/v2/home/layout", i.sections}, {"/api/v2/home/sections/{id}/items", i.sections}, {"/api/v2/library/{library}/sections", i.sections}, {"/api/v2/library/{library}/layout", i.sections}, {"/api/v2/library/{library}/sections/{id}/items", i.sections}, {"/api/v2/recommendations/discover", i.discover}, {"/api/v2/recommendations/similar/{id}", i.similar}, {"/api/v2/watch/{id}", i.detail}, {"/api/v2/catalog/items/{id}/versions", i.detail}, {"/api/v2/catalog/items/{id}", i.detail}} {
+	}{{"/api/v2/home/capabilities", i.homeCapabilities}, {"/api/v2/user/libraries", i.views}, {"/api/v2/home/sections", i.sections}, {"/api/v2/home/layout", i.sections}, {"/api/v2/home/sections/{id}/items", i.sections}, {"/api/v2/library/{library}/sections", i.sections}, {"/api/v2/library/{library}/layout", i.sections}, {"/api/v2/library/{library}/sections/{id}/items", i.sections}, {"/api/v2/recommendations/discover", i.discover}, {"/api/v2/recommendations/similar/{id}", i.similar}, {"/api/v2/watch/{id}", i.detail}, {"/api/v2/catalog/items/{id}/versions", i.detail}, {"/api/v2/catalog/items/{id}/next", i.nextEpisode}, {"/api/v2/catalog/items/{id}", i.detail}} {
 		if err := i.router.Handle("GET", entry.path, entry.h); err != nil {
 			return err
 		}

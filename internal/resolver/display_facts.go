@@ -23,14 +23,17 @@ func displayFactsFromRelease(r core.Release) *core.VersionDisplayFacts {
 		Atmos:        info.Atmos,
 		Group:        info.Group,
 		DynamicRange: displayDynamicRange(r.Name, info),
+		IsPack:       info.FullSeason,
 	}
 	if facts.VideoCodec == "" && facts.Height == 0 && !facts.HDR10 && !facts.DolbyVision &&
 		facts.AudioCodec == "" && facts.Source == "" && facts.Channels == "" &&
-		!facts.Atmos && facts.Group == "" && facts.DynamicRange == "" {
+		!facts.Atmos && facts.Group == "" && facts.DynamicRange == "" && !facts.IsPack {
 		return nil
 	}
 	if !info.FullSeason && len(info.Episodes) <= 1 && r.Size > 0 {
 		facts.Size = r.Size
+	} else if info.FullSeason && r.Size > 0 {
+		facts.PackSize = r.Size
 	}
 	return facts
 }

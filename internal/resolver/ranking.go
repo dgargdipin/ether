@@ -119,6 +119,12 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if a.langRank == b.langRank && a.delivery != b.delivery {
 		return a.delivery > b.delivery
 	}
+	// Within the same quality, format, and delivery tier, prefer torrent
+	// season packs over single-episode releases so bingeing consecutive
+	// episodes reuses one cached container with identical tracks.
+	if x.torrent && y.torrent && x.pack != y.pack {
+		return x.pack
+	}
 	if x.priority != y.priority {
 		return x.priority < y.priority
 	}
@@ -148,10 +154,10 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if x.reliability != y.reliability {
 		return x.reliability > y.reliability
 	}
-	// With nothing else to tell them apart, the single-episode release
-	// goes first: it is the episode's own file, not a season to open.
+	// With nothing else to tell them apart, prefer a season pack for
+	// episode continuity across a season.
 	if x.pack != y.pack {
-		return !x.pack
+		return x.pack
 	}
 	return chapterTiebreak && x.chapters > y.chapters
 }

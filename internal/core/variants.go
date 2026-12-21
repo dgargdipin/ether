@@ -99,6 +99,8 @@ type VersionDisplayFacts struct {
 	Atmos        bool
 	Group        string
 	DynamicRange string
+	IsPack       bool
+	PackSize     int64
 }
 
 // DisplayBitrateKbps uses the known rate first, then estimates it from the

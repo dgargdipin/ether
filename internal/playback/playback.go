@@ -317,6 +317,8 @@ type Manager struct {
 	resume              *resumeStore
 	resumeSaveMu        sync.Mutex
 	resumeSaves         int
+	directPlayPacksMu   sync.Mutex
+	directPlayPacks     map[directPlayPackKey]directPlayPackEntry
 	resumeSaveIdle      chan struct{}
 	playingResumes      *store.Outbox[resumeKey, playingResumeWrite]
 	reg                 *registry // nil on a standalone server

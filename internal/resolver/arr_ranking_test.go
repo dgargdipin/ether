@@ -97,8 +97,8 @@ func TestComparerSeasonPacksCompeteLikeAnyRelease(t *testing.T) {
 		t.Error("a pack with the higher custom format score ranks first")
 	}
 	pack := ep("Boundary.Bay.S01.1080p.WEB-DL.H.264-GRP", 10, 40)
-	if !compareCandidates(single, pack) || compareCandidates(pack, single) {
-		t.Error("an otherwise equal single episode beats a pack, whose season size never compares")
+	if !compareCandidates(pack, single) || compareCandidates(single, pack) {
+		t.Error("within the same quality tier, a season pack beats an otherwise equal single episode")
 	}
 	double := ep("Boundary.Bay.S01E03E04.1080p.WEB-DL.H.264-GRP", 10, 2)
 	if compareCandidates(single, double) || compareCandidates(double, single) {
