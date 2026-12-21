@@ -1028,6 +1028,9 @@ type upsertOpts struct {
 	rowWritten *bool
 	// changed records a row or facet update for a tracked sync write.
 	changed *bool
+	// detailTouched records non-search metadata updates (detail_at, home releases)
+	// that require a cache generation bump without search-index reindexing.
+	detailTouched *bool
 	// joins, set by upsertItems, collects the batch's facet and credit
 	// writes (join_batch.go).
 	joins *joinBatch
@@ -1168,14 +1171,15 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, budget tim
 	var visible map[int64]bool
 	var outcomes []refreshOutcome
 	var added []bool
-	var changed []bool
+	rowWritten := make([]bool, len(items))
+	changed := make([]bool, len(items))
+	var detailTouched bool
 	var txOpts *sql.TxOptions
 	for _, item := range items {
 		if item.committed != nil {
 			visible = make(map[int64]bool, len(items))
 			outcomes = make([]refreshOutcome, len(items))
 			added = make([]bool, len(items))
-			changed = make([]bool, len(items))
 			// If a concurrent insert or update wins, abort the tracked
 			// chunk rather than classify the write from an older snapshot.
 			if postgres {
@@ -1185,7 +1189,7 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, budget tim
 		}
 	}
 	held, err := c.runWriteChunkWithOptions(ctx, budget, txOpts, func(ctx context.Context, tx *sql.Tx) error {
-		stored, err := storedKeys(ctx, tx, titles, visible)
+		stored, err := storedKeys(ctx, tx, titles, visible, postgres)
 		if err != nil {
 			return err
 		}
@@ -1218,20 +1222,17 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, budget tim
 			o.postgres = postgres
 			key := int64(it.t.Key)
 			existed, wasVisible := stored[key], visible[key]
-			var rowWritten bool
-			if it.committed != nil {
-				o.rowWritten, o.changed = &rowWritten, &changed[i]
-			}
+			o.rowWritten, o.changed, o.detailTouched = &rowWritten[i], &changed[i], &detailTouched
 			if err := upsertOne(ctx, tx, it.t, o, now); err != nil {
 				return err
 			}
 			if it.committed != nil {
-				added[i] = rowWritten && o.browsable && !wasVisible
+				added[i] = rowWritten[i] && o.browsable && !wasVisible
 				if added[i] {
 					visible[key] = true
 				}
 				switch {
-				case rowWritten && !existed:
+				case rowWritten[i] && !existed:
 					outcomes[i] = refreshInserted
 				case added[i]:
 					outcomes[i] = refreshPromoted
@@ -1262,7 +1263,11 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, budget tim
 	if err != nil {
 		return held, err
 	}
+	searchDirty := make([]core.Title, 0, len(items))
 	for i, it := range items {
+		if rowWritten[i] || changed[i] {
+			searchDirty = append(searchDirty, it.t)
+		}
 		if it.committed != nil {
 			outcome := outcomes[i]
 			if outcome == refreshUnchanged && changed[i] {
@@ -1271,8 +1276,12 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, budget tim
 			it.committed(it.t, outcome, added[i])
 		}
 	}
-	c.writeGen.Add(1)
-	c.noteSearchWrites(ctx, titles)
+	if len(searchDirty) > 0 || detailTouched || len(fresh) > 0 || len(after) > 0 {
+		c.writeGen.Add(1)
+	}
+	if len(searchDirty) > 0 {
+		c.noteSearchWrites(ctx, searchDirty)
+	}
 	if len(fresh) > 0 {
 		const plannerGrowthBatch = 4096
 		added := uint64(len(fresh))
@@ -1334,19 +1343,29 @@ func (noRows) LastInsertId() (int64, error) { return 0, nil }
 func (noRows) RowsAffected() (int64, error) { return 0, nil }
 
 // storedKeys reads which of titles' keys already have a row, 500 a statement.
-func storedKeys(ctx context.Context, tx *sql.Tx, titles []core.Title, visible map[int64]bool) (map[int64]bool, error) {
+func storedKeys(ctx context.Context, tx *sql.Tx, titles []core.Title, visible map[int64]bool, postgres bool) (map[int64]bool, error) {
 	out := make(map[int64]bool, len(titles))
+	columns := "key"
+	if visible != nil {
+		columns += ", browsable"
+	}
 	for start := 0; start < len(titles); start += 500 {
 		part := titles[start:min(start+500, len(titles))]
-		args := make([]any, len(part))
-		for i, t := range part {
-			args[i] = int64(t.Key)
+		var rows *sql.Rows
+		var err error
+		if !postgres && len(part) > 1 {
+			keys := make([]int64, len(part))
+			for i, t := range part {
+				keys[i] = int64(t.Key)
+			}
+			rows, err = tx.QueryContext(ctx, `SELECT `+columns+` FROM catalog_titles WHERE key IN (SELECT value FROM json_each(?))`, int64KeyJSON(keys))
+		} else {
+			args := make([]any, len(part))
+			for i, t := range part {
+				args[i] = int64(t.Key)
+			}
+			rows, err = tx.QueryContext(ctx, `SELECT `+columns+` FROM catalog_titles WHERE key IN (`+placeholders(len(part))+`)`, args...)
 		}
-		columns := "key"
-		if visible != nil {
-			columns += ", browsable"
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT `+columns+` FROM catalog_titles WHERE key IN (`+placeholders(len(part))+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -1465,11 +1484,34 @@ func prepareTitleUpsert(t core.Title, o upsertOpts, now int64) (preparedTitleUps
 	return preparedTitleUpsert{t: t, releasedTS: releasedTS, releaseEpoch: releaseEpoch, detailInt: detailInt, preserveInt: preserveInt, args: args}, nil
 }
 
+var (
+	titleUpsertSQLite          = buildTitleUpsertSQL(false, false)
+	titleUpsertSQLiteShowSort  = buildTitleUpsertSQL(false, true)
+	titleUpsertPostgres        = buildTitleUpsertSQL(true, false)
+	titleUpsertPostgresShowSort = buildTitleUpsertSQL(true, true)
+)
+
 func titleUpsertSQL(postgres bool) string {
-	return titleUpsertSQLWithShowSort(postgres, false)
+	if postgres {
+		return titleUpsertPostgres
+	}
+	return titleUpsertSQLite
 }
 
 func titleUpsertSQLWithShowSort(postgres, showSort bool) string {
+	switch {
+	case postgres && showSort:
+		return titleUpsertPostgresShowSort
+	case postgres:
+		return titleUpsertPostgres
+	case showSort:
+		return titleUpsertSQLiteShowSort
+	default:
+		return titleUpsertSQLite
+	}
+}
+
+func buildTitleUpsertSQL(postgres, showSort bool) string {
 	foldCols, foldVals, foldUpdate := "", "", ""
 	if !postgres {
 		foldCols = ",title_fold,original_title_fold"
@@ -1565,7 +1607,7 @@ func upsertTitleRow(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts,
 		if o.preserveCounts {
 			preserveCounts = 1
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET tagline=?, summary=?, tagline_language=?, summary_language=?, poster=?, backdrop=?, still=?, logo=?,
+		res, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET tagline=?, summary=?, tagline_language=?, summary_language=?, poster=?, backdrop=?, still=?, logo=?,
 		 child_count=CASE WHEN ?=0 OR ?<>0 THEN ? ELSE child_count END,
 		 leaf_count=CASE WHEN ?=0 OR ?<>0 THEN ? ELSE leaf_count END,
 		 collection_id=?, collection_name=?, fetched_at=?,
@@ -1576,6 +1618,9 @@ func upsertTitleRow(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts,
 			t.CollectionID, t.CollectionName, now, detailInt, now, int64(t.Key))
 		if err != nil {
 			return err
+		}
+		if rn, _ := res.RowsAffected(); rn > 0 && o.changed != nil {
+			*o.changed = true
 		}
 	}
 
@@ -1604,26 +1649,24 @@ func upsertTitleRow(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts,
 			return fmt.Errorf("catalog: upsert %d ratings: %w", t.Key, err)
 		}
 	}
-	if o.rowWritten != nil {
-		n, err := result.RowsAffected()
+	var n, m int64
+	if o.rowWritten != nil || o.preserveDetailed {
+		n, err = result.RowsAffected()
 		if err != nil {
 			return err
 		}
-		m, err := jitter.RowsAffected()
+		m, err = jitter.RowsAffected()
 		if err != nil {
 			return err
 		}
-		*o.rowWritten, *o.changed = n > 0, n+m > 0
+		if o.rowWritten != nil {
+			*o.rowWritten = n > 0
+		}
+		if o.changed != nil && n+m > 0 {
+			*o.changed = true
+		}
 	}
 	if o.preserveDetailed {
-		n, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		m, err := jitter.RowsAffected()
-		if err != nil {
-			return err
-		}
 		if n+m == 0 {
 			var detailed int
 			if err := tx.QueryRowContext(ctx, `SELECT detail FROM catalog_titles WHERE key=?`, int64(t.Key)).Scan(&detailed); err != nil {
@@ -1632,9 +1675,15 @@ func upsertTitleRow(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts,
 			if detailed != 0 {
 				// Search can promote an existing detail row without replacing its facts.
 				if o.browsable {
-					_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET browsable=1,added_at=CASE WHEN added_at=0 THEN ? ELSE added_at END WHERE key=? AND browsable=0`, now, int64(t.Key))
+					res, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET browsable=1,added_at=CASE WHEN added_at=0 THEN ? ELSE added_at END WHERE key=? AND browsable=0`, now, int64(t.Key))
+					if err != nil {
+						return err
+					}
+					if pn, _ := res.RowsAffected(); pn > 0 && o.changed != nil {
+						*o.changed = true
+					}
 				}
-				return err
+				return nil
 			}
 		}
 	}
@@ -1643,8 +1692,12 @@ func upsertTitleRow(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts,
 	// unindexed column avoids the content-column triggers and index churn.
 	// Summary writes never renew details, and the same timestamp writes nothing.
 	if o.detail {
-		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET detail_at=? WHERE key=? AND detail_at<>?`, now, int64(t.Key), now); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET detail_at=? WHERE key=? AND detail_at<>?`, now, int64(t.Key), now)
+		if err != nil {
 			return fmt.Errorf("catalog: detail freshness %d: %w", t.Key, err)
+		}
+		if dn, _ := res.RowsAffected(); dn > 0 && o.detailTouched != nil {
+			*o.detailTouched = true
 		}
 	}
 	updateNames := updateReleaseNames
@@ -1657,18 +1710,29 @@ func upsertTitleRow(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts,
 		return fmt.Errorf("catalog: index release name: %w", err)
 	}
 	if t.RemoteTrailerURL != "" {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_remote_trailers(key, name, url) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET name=excluded.name, url=excluded.url WHERE catalog_remote_trailers.name<>excluded.name OR catalog_remote_trailers.url<>excluded.url`, int64(t.Key), t.RemoteTrailerName, t.RemoteTrailerURL); err != nil {
+		res, err := tx.ExecContext(ctx, `INSERT INTO catalog_remote_trailers(key, name, url) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET name=excluded.name, url=excluded.url WHERE catalog_remote_trailers.name<>excluded.name OR catalog_remote_trailers.url<>excluded.url`, int64(t.Key), t.RemoteTrailerName, t.RemoteTrailerURL)
+		if err != nil {
 			return err
+		}
+		if tn, _ := res.RowsAffected(); tn > 0 && o.detailTouched != nil {
+			*o.detailTouched = true
 		}
 	}
 	if o.releaseDates != nil && t.Type == core.TypeMovie {
 		if err := saveHomeReleases(ctx, tx, t, o.releaseDates, now); err != nil {
 			return err
 		}
+		if o.detailTouched != nil {
+			*o.detailTouched = true
+		}
 	}
 	if o.airDates && !o.detail {
-		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=CASE WHEN released_ts<>? OR release_epoch<>? OR year<>? THEN ? ELSE fetched_at END, released_ts=?, release_epoch=?, year=? WHERE key=? AND (released_ts<>? OR release_epoch<>? OR year<>?)`, releasedTS, prepared.releaseEpoch, t.Year, now, releasedTS, prepared.releaseEpoch, t.Year, int64(t.Key), releasedTS, prepared.releaseEpoch, t.Year); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=CASE WHEN released_ts<>? OR release_epoch<>? OR year<>? THEN ? ELSE fetched_at END, released_ts=?, release_epoch=?, year=? WHERE key=? AND (released_ts<>? OR release_epoch<>? OR year<>?)`, releasedTS, prepared.releaseEpoch, t.Year, now, releasedTS, prepared.releaseEpoch, t.Year, int64(t.Key), releasedTS, prepared.releaseEpoch, t.Year)
+		if err != nil {
 			return fmt.Errorf("catalog: upsert %d air date: %w", t.Key, err)
+		}
+		if an, _ := res.RowsAffected(); an > 0 && o.changed != nil {
+			*o.changed = true
 		}
 	}
 	if !fresh {

@@ -110,6 +110,13 @@ func (d *diskCache) remove(digest [sha256.Size]byte, body []byte) {
 	}
 }
 
+var diskGzipPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
 func (d *diskCache) put(digest [sha256.Size]byte, e cacheEntry) {
 	if d == nil || len(e.body) == 0 {
 		return
@@ -125,17 +132,21 @@ func (d *diskCache) put(digest [sha256.Size]byte, e cacheEntry) {
 		return
 	}
 	var buf bytes.Buffer
-	z, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if err != nil {
-		return
-	}
+	z := diskGzipPool.Get().(*gzip.Writer)
+	z.Reset(&buf)
 	if _, err := z.Write(raw); err != nil {
 		_ = z.Close()
+		z.Reset(io.Discard)
+		diskGzipPool.Put(z)
 		return
 	}
 	if err := z.Close(); err != nil {
+		z.Reset(io.Discard)
+		diskGzipPool.Put(z)
 		return
 	}
+	z.Reset(io.Discard)
+	diskGzipPool.Put(z)
 	if buf.Len() > d.maxEntry {
 		return
 	}

@@ -126,10 +126,16 @@ func (c *Catalog) ShowTrajectories(ctx context.Context, shows []core.RatingKey) 
 	// show lands in exactly one chunk, so per-show points stay ordered
 	// and are never merged across queries.
 	const batch = 200
+	sqlite := store.DialectOf(c.db) != store.Postgres
 	for chunk := range store.Chunks(args, batch) {
 		part := chunk
 		ph := placeholders(len(part))
-		srows, err := c.db.QueryContext(ctx, `SELECT key, status, rating FROM catalog_titles WHERE key IN (`+ph+`)`, part...)
+		qArgs := part
+		if sqlite && len(part) > 1 {
+			ph = `SELECT value FROM json_each(?)`
+			qArgs = []any{anyKeyJSON(part)}
+		}
+		srows, err := c.db.QueryContext(ctx, `SELECT key, status, rating FROM catalog_titles WHERE key IN (`+ph+`)`, qArgs...)
 		if err != nil {
 			return nil, err
 		}
@@ -153,7 +159,7 @@ func (c *Catalog) ShowTrajectories(ctx context.Context, shows []core.RatingKey) 
 		rows, err := c.db.QueryContext(ctx, `
 			SELECT show_key, season, rating FROM catalog_titles`+c.indexedBy("catalog_titles_show_seasons")+`
 			WHERE type='season' AND season>0 AND rating>0 AND release_known=1 AND released_ts<=? AND show_key IN (`+ph+`)
-			ORDER BY show_key ASC, season ASC`, append([]any{nowTS}, part...)...)
+			ORDER BY show_key ASC, season ASC`, append([]any{nowTS}, qArgs...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -298,13 +304,21 @@ func (c *Catalog) RecentEvidenceEpisodes(ctx context.Context, since time.Time) (
 // an unmirrored premiere from a known but unreleased episode.
 func (c *Catalog) CachedDiscoveryEpisodes(ctx context.Context, shows []core.RatingKey) (map[core.RatingKey][]core.Title, error) {
 	out := map[core.RatingKey][]core.Title{}
+	sqlite := store.DialectOf(c.db) != store.Postgres
 	for start := 0; start < len(shows); start += 500 {
 		batch := shows[start:min(start+500, len(shows))]
-		args := make([]any, len(batch))
-		for i, k := range batch {
-			args[i] = k
+		ph := placeholders(len(batch))
+		var args []any
+		if sqlite && len(batch) > 1 {
+			ph = `SELECT value FROM json_each(?)`
+			args = []any{ratingKeyJSON(batch)}
+		} else {
+			args = make([]any, len(batch))
+			for i, k := range batch {
+				args[i] = k
+			}
 		}
-		rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND season>0 AND show_key IN (`+placeholders(len(batch))+`)`, args...)
+		rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND season>0 AND show_key IN (`+ph+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -777,13 +791,21 @@ func (c *Catalog) CachedSeasons(ctx context.Context, shows []core.RatingKey) (ma
 		return out, nil
 	}
 	var all []core.Title
+	sqlite := store.DialectOf(c.db) != store.Postgres
 	for start := 0; start < len(unique); start += 200 {
 		part := unique[start:min(start+200, len(unique))]
-		args := make([]any, len(part))
-		for i, k := range part {
-			args[i] = int64(k)
+		ph := placeholders(len(part))
+		var args []any
+		if sqlite && len(part) > 1 {
+			ph = `SELECT value FROM json_each(?)`
+			args = []any{ratingKeyJSON(part)}
+		} else {
+			args = make([]any, len(part))
+			for i, k := range part {
+				args[i] = int64(k)
+			}
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT key,show_key,season,released_ts,child_count,adult FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='season' AND show_key IN (`+placeholders(len(part))+`) ORDER BY show_key ASC, season ASC`, args...)
+		rows, err := c.db.QueryContext(ctx, `SELECT key,show_key,season,released_ts,child_count,adult FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='season' AND show_key IN (`+ph+`) ORDER BY show_key ASC, season ASC`, args...)
 		if err != nil {
 			return nil, err
 		}

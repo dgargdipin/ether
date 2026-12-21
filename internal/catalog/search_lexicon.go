@@ -390,6 +390,34 @@ func isWordBreak(r rune) bool {
 
 // foldKey lower-cases s, removes accents and keeps only letters and digits.
 func foldKey(s string) string {
+	allASCII := true
+	cleanLower := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			allASCII = false
+			break
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			cleanLower = false
+		}
+	}
+	if allASCII {
+		if cleanLower {
+			return s
+		}
+		var b strings.Builder
+		b.Grow(len(s))
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				b.WriteByte(c + ('a' - 'A'))
+			} else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+				b.WriteByte(c)
+			}
+		}
+		return b.String()
+	}
 	var b strings.Builder
 	for _, r := range norm.NFD.String(s) {
 		if unicode.Is(unicode.Mn, r) || !isWordRune(r) {

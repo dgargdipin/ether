@@ -11,8 +11,8 @@ import (
 // without a bound a long-running server that browses and refreshes the
 // catalogue accumulates every response it ever fetched.
 const (
-	defaultCacheMaxEntries = 20_000
-	defaultCacheMaxBytes   = 256 << 20
+	defaultCacheMaxEntries = 2_000
+	defaultCacheMaxBytes   = 32 << 20
 	// staleRetention is how long past expiry an entry is kept for ETag
 	// revalidation; older ones are swept even when the cache is not full.
 	staleRetention = 7 * 24 * time.Hour

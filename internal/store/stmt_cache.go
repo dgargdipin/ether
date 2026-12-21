@@ -60,9 +60,11 @@ type stmtConn struct {
 	free         map[string][]driver.Stmt
 	rank         map[string]stmtRank
 	clock        uint64
-	reserved     bool
-	freeEntries  int
-	freeOverhead int
+	reserved      bool
+	freeEntries   int
+	freeOverhead  int
+	measuredBytes int
+	estAddedBytes int
 	// gate admits one writer at a time among this process's connections to
 	// the database; inTx is set while this connection's write transaction
 	// holds it. database/sql uses a connection from one goroutine at a time.
@@ -211,15 +213,7 @@ func (c *stmtConn) release(query string, stmt driver.Stmt, reused bool) {
 	if reused && c.freeEntries <= stmtCacheEntries {
 		return
 	}
-	for {
-		bytes, _, err := status.Status(sqlite.DBStatusStmtUsed, false)
-		if err != nil {
-			c.discardFree(query, len(c.free[query])-1)
-			break
-		}
-		if c.freeEntries <= stmtCacheEntries && bytes+c.freeOverhead <= stmtCacheBytes {
-			break
-		}
+	evictOne := func() bool {
 		var victim string
 		var priority uint64
 		found := false
@@ -235,22 +229,57 @@ func (c *stmtConn) release(query string, stmt driver.Stmt, reused bool) {
 			}
 		}
 		if !found {
-			// The statement cannot fit even after all eligible entries
-			// have been removed. Keep the hard memory limit.
-			c.discardFree(query, len(c.free[query])-1)
-			break
+			return false
 		}
 		index := len(c.free[victim]) - 1
 		if victim == query {
 			index--
 		}
 		c.discardFree(victim, index)
+		return true
+	}
+	// Evict excess entries before measuring SQLite's statement memory so we
+	// do not walk all cached VDBEs twice on every cache-full replacement.
+	for c.freeEntries > stmtCacheEntries {
+		if !evictOne() {
+			break
+		}
+	}
+	if !reused {
+		est := max(32*1024, 64*len(query))
+		c.estAddedBytes += est
+	}
+	if c.freeEntries <= stmtCacheEntries && c.measuredBytes > 0 && c.measuredBytes+c.estAddedBytes+c.freeOverhead <= stmtCacheBytes {
+		return
+	}
+	for {
+		bytes, _, err := status.Status(sqlite.DBStatusStmtUsed, false)
+		if err != nil {
+			c.discardFree(query, len(c.free[query])-1)
+			c.measuredBytes = 0
+			c.estAddedBytes = 0
+			break
+		}
+		c.measuredBytes = bytes
+		c.estAddedBytes = 0
+		if c.freeEntries <= stmtCacheEntries && bytes+c.freeOverhead <= stmtCacheBytes {
+			break
+		}
+		if !evictOne() {
+			// The statement cannot fit even after all eligible entries
+			// have been removed. Keep the hard memory limit.
+			c.discardFree(query, len(c.free[query])-1)
+			c.measuredBytes = 0
+			break
+		}
 	}
 	// A connection with no reusable statement must not hold a process-wide
 	// reservation and starve connections which could use one.
 	if c.freeEntries == 0 {
 		clear(c.free)
 		clear(c.rank)
+		c.measuredBytes = 0
+		c.estAddedBytes = 0
 		stmtReservations.Lock()
 		stmtReservations.count--
 		stmtReservations.Unlock()

@@ -145,12 +145,19 @@ func (c *Catalog) noteSearchWrites(ctx context.Context, titles []core.Title) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), searchIndexBuildTimeout)
 	defer cancel()
 	var records []*searchRecord
+	sqlite := store.DialectOf(c.db) != store.Postgres
 	for part := range slices.Chunk(keys, 500) {
-		args := make([]any, len(part))
-		for i, key := range part {
-			args[i] = key
+		var rows []*searchRecord
+		var err error
+		if sqlite && len(part) > 1 {
+			rows, err = c.readSearchRecords(ctx, "key IN (SELECT value FROM json_each(?))", int64KeyJSON(part))
+		} else {
+			args := make([]any, len(part))
+			for i, key := range part {
+				args[i] = key
+			}
+			rows, err = c.readSearchRecords(ctx, "key IN ("+placeholders(len(part))+")", args...)
 		}
-		rows, err := c.readSearchRecords(ctx, "key IN ("+placeholders(len(part))+")", args...)
 		if err != nil {
 			c.log.Warn("catalog: read title search updates", "err", err)
 			return

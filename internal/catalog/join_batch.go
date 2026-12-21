@@ -121,6 +121,12 @@ func (b *joinBatch) flush(ctx context.Context, tx *sql.Tx, now int64) error {
 	}
 	for start := 0; start < len(keys); start += joinChunk {
 		part := keys[start:min(start+joinChunk, len(keys))]
+		if !b.postgres && len(part) > 1 {
+			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=? WHERE key IN (SELECT value FROM json_each(?))`, now, anyKeyJSON(part)); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=? WHERE key IN (`+placeholders(len(part))+`)`, append([]any{now}, part...)...); err != nil {
 			return err
 		}
@@ -149,12 +155,20 @@ func writeFacets(ctx context.Context, tx *sql.Tx, titles []core.Title, changed m
 	}
 	for start := 0; start < len(keys); start += joinChunk {
 		part := keys[start:min(start+joinChunk, len(keys))]
-		ph := placeholders(len(part))
+		var ph string
+		var partArgs []any
+		if !postgres && len(part) > 1 {
+			ph = `SELECT value FROM json_each(?)`
+			partArgs = []any{anyKeyJSON(part)}
+		} else {
+			ph = placeholders(len(part))
+			partArgs = part
+		}
 		var parts []string
 		var args []any
 		for i, f := range facetTables {
 			parts = append(parts, fmt.Sprintf(`SELECT %d, key, %s FROM %s WHERE key IN (%s)`, i, f.col, f.table, ph))
-			args = append(args, part...)
+			args = append(args, partArgs...)
 		}
 		rows, err := tx.QueryContext(ctx, strings.Join(parts, " UNION ALL "), args...)
 		if err != nil {
@@ -302,7 +316,13 @@ func writeCredits(ctx context.Context, tx *sql.Tx, titles []core.Title, changed 
 	var stale []any
 	for start := 0; start < len(keys); start += joinChunk {
 		part := keys[start:min(start+joinChunk, len(keys))]
-		rows, err := tx.QueryContext(ctx, `SELECT key,person_tmdb,kind,role,name,ord,thumb,provider_id FROM catalog_credits WHERE key IN (`+placeholders(len(part))+`)`, part...)
+		var rows *sql.Rows
+		var err error
+		if !postgres && len(part) > 1 {
+			rows, err = tx.QueryContext(ctx, `SELECT key,person_tmdb,kind,role,name,ord,thumb,provider_id FROM catalog_credits WHERE key IN (SELECT value FROM json_each(?))`, anyKeyJSON(part))
+		} else {
+			rows, err = tx.QueryContext(ctx, `SELECT key,person_tmdb,kind,role,name,ord,thumb,provider_id FROM catalog_credits WHERE key IN (`+placeholders(len(part))+`)`, part...)
+		}
 		if err != nil {
 			return err
 		}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -231,6 +232,26 @@ func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, si
 				var err error
 				res, err = readPage(start, end, page)
 				if err != nil {
+					// TMDB enforces a server-side page ceiling (HTTP 400 "Pages
+					// start at 1 and max at 500") even when total_pages exceeds
+					// it. Split a multi-day range so both halves stay below the
+					// cap; on a single day, stop paging cleanly so catalog sync
+					// advances instead of retrying an unreachable page forever.
+					var he *tmdb.HTTPError
+					if page > 1 && errors.As(err, &he) && he.StatusCode == http.StatusBadRequest {
+						if start.Before(end) {
+							days := int(end.Sub(start) / (24 * time.Hour))
+							mid := start.AddDate(0, 0, days/2)
+							next, splitErr := readWindow(start, mid, 1, 0, nil)
+							if splitErr != nil || next != nil {
+								return next, splitErr
+							}
+							return readWindow(mid.AddDate(0, 0, 1), end, 1, 0, nil)
+						}
+						c.log.Warn("catalog: TMDB changes hit API page limit; advancing day",
+							"tv", tv, "day", start.Format(time.DateOnly), "page", page, "total_pages", total)
+						return nil, nil
+					}
 					return nil, err
 				}
 			}

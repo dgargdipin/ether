@@ -56,6 +56,37 @@ func ratingKeyJSON(keys []core.RatingKey) string {
 	return string(b)
 }
 
+func int64KeyJSON(keys []int64) string {
+	b := make([]byte, 0, len(keys)*18+2)
+	b = append(b, '[')
+	for i, k := range keys {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendInt(b, k, 10)
+	}
+	b = append(b, ']')
+	return string(b)
+}
+
+func anyKeyJSON(keys []any) string {
+	b := make([]byte, 0, len(keys)*18+2)
+	b = append(b, '[')
+	for i, raw := range keys {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		switch k := raw.(type) {
+		case int64:
+			b = strconv.AppendInt(b, k, 10)
+		case core.RatingKey:
+			b = strconv.AppendInt(b, int64(k), 10)
+		}
+	}
+	b = append(b, ']')
+	return string(b)
+}
+
 func (c *Catalog) stepAsideCondition(column string, f core.Filter) (string, []any) {
 	if f.StepAsideProtocol == "" {
 		return "", nil
