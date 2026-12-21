@@ -88,7 +88,7 @@ func (s *Service) rankReleaseChoices(ctx context.Context, req core.ResolveReques
 			availability, note = core.VersionCached, ""
 		}
 		v := core.ReleaseVariant{ID: rel.ID, Label: releaseparse.VersionLabel(rel, rel.Size),
-			Edition: rel.Info.Edition, Release: rel, Info: info, Availability: availability, AvailabilityNote: note}
+			Edition: rel.Info.Edition, Release: rel, Info: info, DisplayFacts: displayFactsFromRelease(rel), Availability: availability, AvailabilityNote: note}
 		if availability == core.VersionInstant || availability == core.VersionCached {
 			ready = append(ready, v)
 		} else {

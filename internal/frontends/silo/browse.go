@@ -1341,16 +1341,46 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 			t := d.Title
 			if chooser, ok := i.host.Editions.(frontend.ReleaseChoiceSource); ok && e == nil {
 				// Run an explicit interactive indexer search (same path Plex's
-				// live release picker uses) so cold titles populate concrete
-				// version slots instead of staying on unattended cache-only reads.
+				// live release picker uses) and return those ranked concrete
+				// choices (including season packs with full DisplayFacts)
+				// directly instead of falling back to cached placeholder slots.
 				liveCtx, liveCancel := context.WithTimeout(r.Context(), 10*time.Second)
-				_, _ = chooser.ReleaseChoices(liveCtx, frontend.ResolveRequest{
+				choices, cerr := chooser.ReleaseChoices(liveCtx, frontend.ResolveRequest{
 					Title:  &t,
 					User:   v,
 					Client: capability.Client,
 				}, true)
 				liveCancel()
-				if fresh, derr := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), req); derr == nil {
+				if cerr == nil && len(choices) > 0 {
+					mapped := make([]frontend.Version, 0, min(len(choices), 24))
+					now := time.Now()
+					for _, ch := range choices {
+						if ch.Availability == frontend.VersionUnavailable || ch.Release.ID == "" {
+							continue
+						}
+						fv := frontend.Version{
+							ID:           ch.Release.ID,
+							ReleaseID:    ch.Release.ID,
+							Name:         quality.VariantLabel(ch),
+							Edition:      ch.Edition,
+							Media:        ch.Info,
+							Display:      quality.VariantDisplay(ch, d.Title.Type == "movie"),
+							DisplayFacts: ch.DisplayFacts,
+							AddedAt:      d.Title.DateAdded(now),
+						}
+						if !ch.Release.PubDate.IsZero() {
+							pub := ch.Release.PubDate
+							fv.PublishedAt = &pub
+						}
+						mapped = append(mapped, fv)
+						if len(mapped) >= 24 {
+							break
+						}
+					}
+					if len(mapped) > 0 {
+						d.Versions = mapped
+					}
+				} else if fresh, derr := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), req); derr == nil {
 					d.Versions = fresh.Versions
 				} else {
 					d.Versions = nil

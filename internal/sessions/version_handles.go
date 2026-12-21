@@ -249,7 +249,27 @@ func (v *versionHandles) versionHandles(ctx context.Context, scope frontend.Vers
 	}
 	out := make(map[string]string, len(releases))
 	for _, release := range releases {
-		if release == "" || len(release) > 512 || !offered[release] {
+		if release == "" || len(release) > 512 {
+			if partial {
+				continue
+			}
+			return nil, core.ErrNotFound
+		}
+		if !offered[release] {
+			// Silo's interactive ?live=1 release browser issues concrete handles
+			// for viewer-authorized releases returned by ReleaseChoices for this
+			// exact item. Recording them in RememberVersionOffer keeps source
+			// offer creation and playback admission strictly scoped to (viewer,
+			// device, handle) while policy still runs at playback time.
+			if v.protocol == "silo" && v.broker.deps.LookupVersionRelease != nil &&
+				!core.IsAutoVersionSelector(release) && !core.IsExplicitVersionSlotSelector(release) {
+				if rel, ok := v.broker.deps.LookupVersionRelease(item, release); ok && rel.ID == release {
+					h := versionID(v.key, v.protocol, item, release)
+					v.RememberVersionOffer(scope, h, core.ReleaseVariant{ID: release, Release: rel})
+					out[release] = h
+					continue
+				}
+			}
 			if partial {
 				continue
 			}
