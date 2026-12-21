@@ -1164,6 +1164,51 @@ func (e *Engine) HomeCandidatesFor(ctx context.Context, u *core.User, hc core.Hu
 	return toHubs(e.home(ctx, u, hc, "", limit, false).Rows), nil
 }
 
+// WatchlistCandidates returns only Trakt watchlist rows from the viewer's
+// warm model without triggering full Home shelf assembly (used when callers
+// request Purpose=RowWatchlist, e.g. checking watchlist availability).
+func (e *Engine) WatchlistCandidates(ctx context.Context, u *core.User, limit int) ([]core.Hub, error) {
+	if u == nil || u.ID <= 0 {
+		return nil, nil
+	}
+	e.mu.Lock()
+	m := e.models[u.ID]
+	e.mu.Unlock()
+	if m == nil {
+		e.ensureModel(u.ID)
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	var hubs []core.Hub
+	for _, row := range m.rows {
+		if row == nil || row.kind != KindTraktWatch {
+			continue
+		}
+		items := make([]core.Title, 0, min(len(row.items), limit))
+		for _, it := range row.items {
+			if len(items) >= limit {
+				break
+			}
+			items = append(items, it.t)
+		}
+		if len(items) == 0 {
+			continue
+		}
+		hubs = append(hubs, core.Hub{
+			ID:           row.id,
+			Title:        row.title,
+			TitleMessage: row.titleMessage,
+			Type:         "mixed",
+			Context:      row.context,
+			Items:        items,
+			More:         len(row.items) > len(items),
+		})
+	}
+	return hubs, nil
+}
+
 // HomeCandidatesWithPolicy applies per-request visibility before ranking.
 func (e *Engine) HomeCandidatesWithPolicy(ctx context.Context, u *core.User, hc core.HubContext, limit int, allow func(context.Context, *core.User, *core.Title) bool) ([]core.Hub, error) {
 	if allow == nil {

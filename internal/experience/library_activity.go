@@ -392,7 +392,7 @@ func (s *Service) latestScopedEpisodes(ctx context.Context, v *core.User, baseFi
 				return nil, nil
 			}
 			if fits {
-				page, err := s.d.Browse(ctx, core.BrowseQuery{Filter: filter, Sort: core.SortAdded, Desc: true, Limit: limit, NoTotal: true})
+				page, err := s.d.Browse(ctx, core.BrowseQuery{Filter: filter, Sort: core.SortAdded, Desc: true, Limit: limit, NoTotal: true, ListDisplayFacts: true})
 				if err != nil {
 					return nil, err
 				}
@@ -471,7 +471,7 @@ func (s *Service) latestFromBrowseScan(ctx context.Context, v *core.User, filter
 			}
 			page, err = s.d.AiredEpisodes(ctx, 0, offset, fetch)
 		} else {
-			page, err = s.d.Browse(ctx, core.BrowseQuery{Filter: filter, Sort: core.SortAdded, Desc: true, Offset: offset, Limit: fetch, NoTotal: true})
+			page, err = s.d.Browse(ctx, core.BrowseQuery{Filter: filter, Sort: core.SortAdded, Desc: true, Offset: offset, Limit: fetch, NoTotal: true, ListDisplayFacts: true})
 		}
 		if err != nil {
 			return nil, err

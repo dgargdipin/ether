@@ -64,7 +64,7 @@ func (e *Engine) originRow(ctx context.Context, src core.RowSource) *pageRowBase
 	for _, typ := range types {
 		f.Type = typ
 		page, err := e.catalog.Browse(core.WithLocalResponse(ctx), core.BrowseQuery{
-			Filter: f, Sort: core.SortPopularity, Desc: true, Limit: pageRowListLen, NoTotal: true,
+			Filter: f, Sort: core.SortPopularity, Desc: true, Limit: pageRowListLen, NoTotal: true, ListDisplayFacts: true,
 		})
 		if err != nil {
 			continue

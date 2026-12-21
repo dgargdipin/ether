@@ -382,6 +382,7 @@ type Catalog struct {
 	airedCache     *lru.Cache[airedCacheKey, airedShowSnapshot]
 	browseShuffles map[string]browseShuffle
 	episodeWalks   *lru.Cache[episodeWalkKey, episodeWalkCursor] // guarded by cacheMu
+	episodeTitles  *lru.Cache[episodeTitlesCacheKey, map[core.RatingKey][]string]
 	grandCache     map[core.RatingKey]cachedBrowse
 	facetCache     map[string]cachedFacet
 	statsCache     cachedStats
@@ -658,6 +659,7 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 		titleCache: map[core.RatingKey]cachedStoredTitle{}, countCache: map[string]cachedCount{},
 		browseCache: newBrowseCache(), airedCache: newAiredCache(), grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
 		episodeWalks:   lru.New(lru.Options[episodeWalkKey, episodeWalkCursor]{MaxEntries: 512}),
+		episodeTitles:  lru.New(lru.Options[episodeTitlesCacheKey, map[core.RatingKey][]string]{MaxEntries: 128}),
 		personHydrated: map[int64]time.Time{}, listMirrored: map[string]time.Time{}}
 	c.setNow(time.Now)
 	c.SetTMDB(client)

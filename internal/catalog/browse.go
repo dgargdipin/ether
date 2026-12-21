@@ -206,6 +206,9 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 		}
 		return page, nil
 	}
+	if rank != nil {
+		ctx = withRankProjection(ctx, rank)
+	}
 	if len(q.SortTerms) != 0 {
 		var items []core.Title
 		if source := localAddedSortSource(q); source != "" {
@@ -365,9 +368,6 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 	if computedAdded {
 		// The date expression comes before the filter in the narrow subquery.
 		queryArgs = append(airAddedArgs(asOf), pageArgs...)
-	}
-	if rank != nil {
-		ctx = withRankProjection(ctx, rank)
 	}
 	var items []core.Title
 	years, byYear := yearMergeable(q, offset, limit)

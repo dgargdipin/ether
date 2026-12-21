@@ -136,16 +136,12 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 		}
 	}
 	enfCol := storedEnforcementSQL("catalog_titles")
-	for part := range store.Chunks(missing, 200) {
-		args := make([]any, len(part))
-		for i, key := range part {
-			args[i] = key
-		}
-		rows, err := c.db.QueryContext(ctx, `SELECT key, content_rating, `+enfCol+`, certifications FROM catalog_titles WHERE key IN (`+placeholders(len(args))+`)`, args...)
+	if len(missing) > 1 && store.DialectOf(c.db) != store.Postgres {
+		rows, err := c.db.QueryContext(ctx, `SELECT key, content_rating, `+enfCol+`, certifications FROM catalog_titles WHERE key IN (SELECT value FROM json_each(?))`, ratingKeyJSON(missing))
 		if err != nil {
 			return err
 		}
-		loaded := make(map[core.RatingKey]storedRatingFacts, len(part))
+		loaded := make(map[core.RatingKey]storedRatingFacts, len(missing))
 		for rows.Next() {
 			var key core.RatingKey
 			var fact storedRatingFacts
@@ -163,8 +159,40 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 		if err != nil {
 			return err
 		}
-		for _, key := range part {
+		for _, key := range missing {
 			facts.byKey[key] = loaded[key]
+		}
+	} else {
+		for part := range store.Chunks(missing, 200) {
+			args := make([]any, len(part))
+			for i, key := range part {
+				args[i] = key
+			}
+			rows, err := c.db.QueryContext(ctx, `SELECT key, content_rating, `+enfCol+`, certifications FROM catalog_titles WHERE key IN (`+placeholders(len(args))+`)`, args...)
+			if err != nil {
+				return err
+			}
+			loaded := make(map[core.RatingKey]storedRatingFacts, len(part))
+			for rows.Next() {
+				var key core.RatingKey
+				var fact storedRatingFacts
+				var raw string
+				if err := rows.Scan(&key, &fact.content, &fact.enforcement, &raw); err != nil {
+					rows.Close()
+					return err
+				}
+				fact.found = true
+				fact.certifications = decodeCertifications(raw)
+				loaded[key] = fact
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return err
+			}
+			for _, key := range part {
+				facts.byKey[key] = loaded[key]
+			}
 		}
 	}
 	for key, indexes := range idx {

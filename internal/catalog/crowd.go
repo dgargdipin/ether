@@ -308,6 +308,14 @@ func (c *Catalog) titlesByKeysProjected(ctx context.Context, keys []core.RatingK
 	}
 	c.cacheMu.RUnlock()
 
+	if projection == nil {
+		if cand := core.RankingCandidatesFrom(ctx); cand != nil && rankProjectionFrom(ctx) == nil {
+			ctx = withRankProjection(ctx, &rankProjection{
+				facts:  cand.Facts | c.policyFacts(c.visibilityFor(ctx)) | c.viewerPolicyFacts(ctx),
+				detail: cand.Detail,
+			})
+		}
+	}
 	const batch = 200
 	for chunk := range store.Chunks(missing, batch) {
 		part := chunk
@@ -319,13 +327,14 @@ func (c *Catalog) titlesByKeysProjected(ctx context.Context, keys []core.RatingK
 		if includeUnairedChildren {
 			query = c.queryPagedTitles
 		}
-		statement := `SELECT ` + titleCols + ` FROM catalog_titles WHERE key IN (` + placeholders(len(part)) + `)`
+		ph, bound := c.hydrationKeys(args)
+		statement := `SELECT ` + titleCols + ` FROM catalog_titles WHERE key IN (` + ph + `)`
 		var ts []core.Title
 		var err error
 		if projection == nil {
-			ts, err = query(ctx, statement, args...)
+			ts, err = query(ctx, statement, bound...)
 		} else {
-			ts, err = c.queryListRows(ctx, projection, statement, args...)
+			ts, err = c.queryListRows(ctx, projection, statement, bound...)
 			if err == nil {
 				err = c.ProjectEpisodeTitles(ctx, ts)
 			}

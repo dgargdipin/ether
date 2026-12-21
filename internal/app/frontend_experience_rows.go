@@ -83,10 +83,12 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 		return nil, core.ErrNotFound
 	}
 	// AdditionalRows supplies Ether's watchlist. The ranker can also
-	// contribute the linked Trakt watchlist.
-	if req.Placement == frontend.PlacementHome && req.Purpose == frontend.RowWatchlist &&
-		(a.trakt == nil || !a.trakt.Connected(ctx, req.Viewer.ID)) {
-		return nil, nil
+	// contribute the linked Trakt watchlist without assembling all Home rows.
+	if req.Placement == frontend.PlacementHome && req.Purpose == frontend.RowWatchlist {
+		if a.trakt == nil || !a.trakt.Connected(ctx, req.Viewer.ID) {
+			return nil, nil
+		}
+		return rankedCandidates(a.personalize.WatchlistCandidates(ctx, req.Viewer, req.Limit))
 	}
 	// Next Up is viewer history even when a taste model is ready. Building
 	// discovery candidates here visits dozens of unrelated catalogue windows.

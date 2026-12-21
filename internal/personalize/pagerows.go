@@ -181,7 +181,7 @@ func (e *Engine) homeRecentlyAdded(ctx context.Context, pl *pagePlan, r *rule, u
 		if lib.Plugin != "" {
 			items = e.libraryItems(ctx, base, lib, base.kind, plugin)
 		} else {
-			q := core.BrowseQuery{Filter: core.Filter{Type: lib.MediaType, KnownAddedDate: true, LocalOnly: true}, Sort: core.SortAdded, Desc: true, Limit: pageRowListLen, NoTotal: true}
+			q := core.BrowseQuery{Filter: core.Filter{Type: lib.MediaType, KnownAddedDate: true, LocalOnly: true}, Sort: core.SortAdded, Desc: true, Limit: pageRowListLen, NoTotal: true, ListDisplayFacts: true}
 			var page core.Page
 			var err error
 			if e.opts.BrowsePageLibrary != nil {

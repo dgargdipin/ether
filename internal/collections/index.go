@@ -182,49 +182,74 @@ func entryFromTitle(t core.Title, in *interner, now time.Time) *entry {
 	} else if added := t.DateAdded(now); !added.IsZero() {
 		e.displayAdded = added.Unix()
 	}
-	for _, g := range t.Genres {
-		e.genres = append(e.genres, in.str(g))
-		e.genresLC = append(e.genresLC, in.lower(g))
-	}
-	for _, c := range t.Countries {
-		e.countriesLC = append(e.countriesLC, in.lower(c))
-	}
-	for _, s := range t.Studios {
-		e.studiosLC = append(e.studiosLC, in.lower(s))
-	}
-	for _, k := range t.Keywords {
-		e.keywordsLC = append(e.keywordsLC, in.lower(k))
-	}
-	for _, p := range t.Cast {
-		if p.TMDB > 0 {
-			e.cast = append(e.cast, p.TMDB)
-		}
-		if n := in.lower(p.Name); n != "" {
-			e.castNamesLC = append(e.castNamesLC, n)
+	if len(t.Genres) > 0 {
+		e.genres = make([]string, 0, len(t.Genres))
+		e.genresLC = make([]string, 0, len(t.Genres))
+		for _, g := range t.Genres {
+			e.genres = append(e.genres, in.str(g))
+			e.genresLC = append(e.genresLC, in.lower(g))
 		}
 	}
-	for _, p := range t.Directors {
-		if p.TMDB > 0 {
-			e.directors = append(e.directors, p.TMDB)
-		}
-		if n := in.lower(p.Name); n != "" {
-			e.directorNamesLC = append(e.directorNamesLC, n)
+	if len(t.Countries) > 0 {
+		e.countriesLC = make([]string, 0, len(t.Countries))
+		for _, c := range t.Countries {
+			e.countriesLC = append(e.countriesLC, in.lower(c))
 		}
 	}
-	for _, p := range t.Writers {
-		if p.TMDB > 0 {
-			e.writers = append(e.writers, p.TMDB)
-		}
-		if n := in.lower(p.Name); n != "" {
-			e.writerNamesLC = append(e.writerNamesLC, n)
+	if len(t.Studios) > 0 {
+		e.studiosLC = make([]string, 0, len(t.Studios))
+		for _, s := range t.Studios {
+			e.studiosLC = append(e.studiosLC, in.lower(s))
 		}
 	}
-	for _, p := range t.Crew {
-		if p.TMDB > 0 {
-			e.crew = append(e.crew, p.TMDB)
+	if len(t.Keywords) > 0 {
+		e.keywordsLC = make([]string, 0, len(t.Keywords))
+		for _, k := range t.Keywords {
+			e.keywordsLC = append(e.keywordsLC, in.lower(k))
 		}
-		if n := in.lower(p.Name); n != "" {
-			e.crewNamesLC = append(e.crewNamesLC, n)
+	}
+	if len(t.Cast) > 0 {
+		e.cast = make([]int64, 0, len(t.Cast))
+		for _, p := range t.Cast {
+			if p.TMDB > 0 {
+				e.cast = append(e.cast, p.TMDB)
+			}
+			if n := in.lower(p.Name); n != "" {
+				e.castNamesLC = append(e.castNamesLC, n)
+			}
+		}
+	}
+	if len(t.Directors) > 0 {
+		e.directors = make([]int64, 0, len(t.Directors))
+		for _, p := range t.Directors {
+			if p.TMDB > 0 {
+				e.directors = append(e.directors, p.TMDB)
+			}
+			if n := in.lower(p.Name); n != "" {
+				e.directorNamesLC = append(e.directorNamesLC, n)
+			}
+		}
+	}
+	if len(t.Writers) > 0 {
+		e.writers = make([]int64, 0, len(t.Writers))
+		for _, p := range t.Writers {
+			if p.TMDB > 0 {
+				e.writers = append(e.writers, p.TMDB)
+			}
+			if n := in.lower(p.Name); n != "" {
+				e.writerNamesLC = append(e.writerNamesLC, n)
+			}
+		}
+	}
+	if len(t.Crew) > 0 {
+		e.crew = make([]int64, 0, len(t.Crew))
+		for _, p := range t.Crew {
+			if p.TMDB > 0 {
+				e.crew = append(e.crew, p.TMDB)
+			}
+			if n := in.lower(p.Name); n != "" {
+				e.crewNamesLC = append(e.crewNamesLC, n)
+			}
 		}
 	}
 	e.detail = len(t.Keywords) > 0 || len(t.Cast) > 0 || t.Runtime > 0
@@ -564,12 +589,39 @@ func (ix *index) load(ctx context.Context) (*snapshot, error) {
 		return nil, err
 	}
 	in := newInterner()
-	snap := &snapshot{entries: make(map[core.RatingKey]*entry, len(items)), print: fp, builtAt: now}
-	for _, item := range items {
-		e := entryFromTitle(item.Title, in, now)
-		e.detail = e.detail || item.Detailed
+	snap := &snapshot{
+		entries: make(map[core.RatingKey]*entry, len(items)),
+		order:   make([]*entry, 0, len(items)),
+		print:   fp,
+		builtAt: now,
+	}
+	// Pack all numeric person IDs into one pointer-free backing slab so Go's GC
+	// does not track hundreds of thousands of tiny credit slices.
+	totalIDs := 0
+	for i := range items {
+		t := &items[i].Title
+		totalIDs += len(t.Cast) + len(t.Directors) + len(t.Writers) + len(t.Crew)
+	}
+	idSlab := make([]int64, 0, totalIDs)
+	packIDs := func(src []int64) []int64 {
+		if len(src) == 0 {
+			return nil
+		}
+		start := len(idSlab)
+		idSlab = append(idSlab, src...)
+		return idSlab[start:len(idSlab):len(idSlab)]
+	}
+	for i := range items {
+		e := entryFromTitle(items[i].Title, in, now)
+		e.cast = packIDs(e.cast)
+		e.directors = packIDs(e.directors)
+		e.writers = packIDs(e.writers)
+		e.crew = packIDs(e.crew)
+		e.detail = e.detail || items[i].Detailed
 		snap.entries[e.key] = e
 		snap.order = append(snap.order, e)
+		// Clear source item slices as we go so GC can reclaim MirrorItem data early.
+		items[i] = catalog.MirrorItem{}
 	}
 	snap.popularityRange = cataloguePopularityRange(snap)
 	return snap, nil

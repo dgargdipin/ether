@@ -311,38 +311,129 @@ func (c *Catalog) StoredEpisodeTitles(ctx context.Context, show core.RatingKey) 
 	return c.storedEpisodeTitles(ctx, show)
 }
 
+type episodeTitlesCacheKey struct {
+	show core.RatingKey
+	gen  uint64
+}
+
 func (c *Catalog) storedEpisodeTitles(ctx context.Context, show core.RatingKey) (map[core.RatingKey][]string, error) {
+	gen := c.writeGen.Load()
+	if c.episodeTitles != nil {
+		c.cacheMu.Lock()
+		cached, ok := c.episodeTitles.Get(episodeTitlesCacheKey{show: show, gen: gen})
+		c.cacheMu.Unlock()
+		if ok {
+			return cached, nil
+		}
+	}
 	const maxTitles = 8192
-	ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	qctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	rows, err := c.db.QueryContext(ctx, `WITH episodes AS (
-		SELECT key, title, original_title, english_title FROM catalog_titles`+c.indexedBy("catalog_titles_show")+`
-		WHERE show_key=? AND type='episode' LIMIT ?
-	)
-	SELECT key, title FROM episodes
-	UNION ALL SELECT key, original_title FROM episodes WHERE original_title<>''
-	UNION ALL SELECT key, english_title FROM episodes WHERE english_title<>''
-	UNION ALL SELECT e.key, a.title FROM episodes e JOIN catalog_alt_titles a ON a.key=e.key
-	UNION ALL SELECT episode_key, title FROM catalog_order_episodes WHERE show_key=? AND title<>''
-	LIMIT ?`, show, maxTitles+1, show, maxTitles+1)
+	reader := c.metadataReader(qctx)
+	rows, err := store.QueryRead(qctx, reader, `SELECT key, title, original_title, english_title FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE show_key=? AND type='episode' LIMIT ?`, show, maxTitles+1)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	titles := make(map[core.RatingKey][]string)
-	for n := 0; rows.Next(); n++ {
-		// An incomplete result could omit a title of the requested episode.
-		if n == maxTitles {
-			return nil, nil
-		}
+	var epKeys []core.RatingKey
+	count := 0
+	overflow := false
+	for rows.Next() {
 		var key core.RatingKey
-		var title string
-		if err := rows.Scan(&key, &title); err != nil {
+		var title, orig, eng string
+		if err := rows.Scan(&key, &title, &orig, &eng); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if title != "" {
-			titles[key] = append(titles[key], title)
+		epKeys = append(epKeys, key)
+		for _, candidate := range [3]string{title, orig, eng} {
+			if candidate == "" {
+				continue
+			}
+			if count >= maxTitles {
+				overflow = true
+				break
+			}
+			titles[key] = append(titles[key], candidate)
+			count++
+		}
+		if overflow {
+			break
 		}
 	}
-	return titles, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if overflow || len(epKeys) > maxTitles {
+		return nil, nil
+	}
+	if len(epKeys) > 0 {
+		keyFilter, keyArgs := ratingKeyMembership(c.db, "key", false, epKeys)
+		if store.DialectOf(c.db) != store.Postgres && len(epKeys) > 1 {
+			keyFilter = "key IN (SELECT value FROM json_each(?))"
+			keyArgs = []any{ratingKeyJSON(epKeys)}
+		}
+		altRows, err := store.QueryRead(qctx, reader, `SELECT key, title FROM catalog_alt_titles WHERE `+keyFilter+` AND title<>'' LIMIT ?`, append(keyArgs, maxTitles-count+1)...)
+		if err != nil {
+			return nil, err
+		}
+		for altRows.Next() {
+			var key core.RatingKey
+			var title string
+			if err := altRows.Scan(&key, &title); err != nil {
+				altRows.Close()
+				return nil, err
+			}
+			if count >= maxTitles {
+				overflow = true
+				break
+			}
+			titles[key] = append(titles[key], title)
+			count++
+		}
+		err = altRows.Err()
+		altRows.Close()
+		if err != nil {
+			return nil, err
+		}
+		if overflow {
+			return nil, nil
+		}
+	}
+	if c.hasEpisodeLayouts.Load() {
+		ordRows, err := store.QueryRead(qctx, reader, `SELECT episode_key, title FROM catalog_order_episodes WHERE show_key=? AND title<>'' LIMIT ?`, show, maxTitles-count+1)
+		if err != nil {
+			return nil, err
+		}
+		for ordRows.Next() {
+			var key core.RatingKey
+			var title string
+			if err := ordRows.Scan(&key, &title); err != nil {
+				ordRows.Close()
+				return nil, err
+			}
+			if count >= maxTitles {
+				overflow = true
+				break
+			}
+			titles[key] = append(titles[key], title)
+			count++
+		}
+		err = ordRows.Err()
+		ordRows.Close()
+		if err != nil {
+			return nil, err
+		}
+		if overflow {
+			return nil, nil
+		}
+	}
+	if c.episodeTitles != nil && c.writeGen.Load() == gen {
+		c.cacheMu.Lock()
+		c.episodeTitles.Add(episodeTitlesCacheKey{show: show, gen: gen}, titles)
+		c.cacheMu.Unlock()
+	}
+	return titles, nil
 }

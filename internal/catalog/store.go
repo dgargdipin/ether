@@ -483,13 +483,17 @@ func (c *Catalog) hydrateFactBatch(ctx context.Context, items []core.Title, idx 
 			} else {
 				// Filter to episode keys only so movies/shows never enter the
 				// episode air-date join. key is the rowid (INTEGER PRIMARY KEY).
-				epArgs := make([]any, len(episodes))
-				for i, ek := range episodes {
-					epArgs[i] = int64(ek)
+				// Use a single fixed-shape json_each query for batches (>1) so
+				// SQLite prepared statements stay cached across varying sizes.
+				if len(episodes) == 1 {
+					keyedParts[len(parts)] = []any{int64(episodes[0])}
+					part("t.key", "'episode_air'", stamp, "''", "''", "''", "''", "''", "''", "''",
+						`catalog_titles t NOT INDEXED`+joins+` WHERE t.type='episode' AND t.key IN (?)`)
+				} else {
+					keyedParts[len(parts)] = []any{ratingKeyJSON(episodes)}
+					part("t.key", "'episode_air'", stamp, "''", "''", "''", "''", "''", "''", "''",
+						`catalog_titles t NOT INDEXED`+joins+` WHERE t.type='episode' AND t.key IN (SELECT value FROM json_each(?))`)
 				}
-				keyedParts[len(parts)] = epArgs
-				part("t.key", "'episode_air'", stamp, "''", "''", "''", "''", "''", "''", "''",
-					`catalog_titles t NOT INDEXED`+joins+` WHERE t.type='episode' AND t.key IN (`+placeholders(len(episodes))+`)`)
 			}
 		}
 	}
@@ -864,7 +868,7 @@ func (c *Catalog) querySeriesIdentities(ctx context.Context, showArgs []any, nee
 		return "COALESCE(CAST((SELECT " + array + "(" + values + ") FROM " + source + ") AS TEXT),'[]')"
 	}
 	showKeys, showBound := c.hydrationKeys(showArgs)
-	if len(showArgs) <= inlineKeyLimit {
+	if !strings.HasPrefix(showKeys, "SELECT ") {
 		showKeys = "VALUES " + strings.TrimSuffix(strings.Repeat("(CAST(? AS BIGINT)),", len(showArgs)), ",")
 	}
 	// Only later episodes need sibling counts to get the absolute number.
@@ -2228,9 +2232,20 @@ func (c *Catalog) applySortTitleBatch(ctx context.Context, updates []sortTitleUp
 	return true
 }
 
-// hydrationKeys uses the same bounded binding representation as catalogue
-// membership filters, preserving integer rating keys across both dialects.
+// hydrationKeys uses a fixed-shape json_each subquery on SQLite for multi-key
+// batches so SQLite's prepared-statement cache hits across all batch sizes
+// instead of re-preparing an 8-way UNION ALL for every distinct key count.
 func (c *Catalog) hydrationKeys(args []any) (string, []any) {
+	if len(args) <= 1 {
+		return placeholders(len(args)), args
+	}
+	if store.DialectOf(c.db) != store.Postgres {
+		keys := make([]core.RatingKey, len(args))
+		for i, key := range args {
+			keys[i] = core.RatingKey(key.(int64))
+		}
+		return "SELECT value FROM json_each(?)", []any{ratingKeyJSON(keys)}
+	}
 	if len(args) <= inlineKeyLimit {
 		return placeholders(len(args)), args
 	}

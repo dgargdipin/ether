@@ -38,7 +38,7 @@ type airedResult struct {
 type airedCacheKey struct {
 	show       core.RatingKey
 	generation uint64
-	second     int64
+	minute     int64
 }
 
 type airedShowSnapshot struct {
@@ -173,12 +173,12 @@ func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []cor
 	if c.airedCache == nil {
 		return queryAiredCounts(ctx, c.db, reader, now, keys, c.indexedBy)
 	}
-	second := now.Unix()
+	minute := now.Unix() / 60
 	var missing []core.RatingKey
 	cached := make(map[core.RatingKey]airedShowSnapshot, len(keys))
 	c.cacheMu.Lock()
 	for _, show := range keys {
-		if snapshot, ok := c.airedCache.Get(airedCacheKey{show, generation, second}); ok {
+		if snapshot, ok := c.airedCache.Get(airedCacheKey{show, generation, minute}); ok {
 			cached[show] = snapshot
 		} else {
 			missing = append(missing, show)
@@ -203,7 +203,7 @@ func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []cor
 			c.cacheMu.Lock()
 			for _, show := range missing {
 				total, found := res.shows[show]
-				c.airedCache.Add(airedCacheKey{show, generation, second}, airedShowSnapshot{total, found, seasons[show]})
+				c.airedCache.Add(airedCacheKey{show, generation, minute}, airedShowSnapshot{total, found, seasons[show]})
 			}
 			c.cacheMu.Unlock()
 		}

@@ -15,7 +15,7 @@ import (
 const (
 	libraryPoolEntries     = 24
 	libraryPoolPageSize    = 240
-	libraryPoolBuildBudget = time.Second
+	libraryPoolBuildBudget = 2500 * time.Millisecond
 	libraryPoolRetryDelay  = time.Minute
 )
 
@@ -133,7 +133,8 @@ type libraryWindows struct {
 }
 
 func (e *Engine) buildLibraryPool(ctx context.Context, key libraryPoolKey) *libraryPool {
-	ctx = core.WithSearchLocalOnly(core.WithLocalResponse(core.WithoutCatalogViewer(ctx)))
+	rank := &core.SearchCandidates{Facts: core.VisibilityFacts}
+	ctx = core.WithRankingCandidates(core.WithSearchLocalOnly(core.WithLocalResponse(core.WithoutCatalogViewer(ctx))), rank)
 	now := e.now()
 	pool := &libraryPool{}
 	read := func(sort core.SortOrder, f core.Filter) []core.Title {

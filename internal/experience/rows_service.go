@@ -175,7 +175,7 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 			return nil, err
 		}
 	}
-	if s.d.Layout != nil {
+	if s.d.Layout != nil && req.Purpose != frontend.RowContinue && req.Purpose != frontend.RowNextUp && req.Purpose != frontend.RowWatchlist {
 		candidates := make([]LayoutCandidate, len(out))
 		layoutInput := make([]frontend.Row, len(out))
 		for i, row := range out {

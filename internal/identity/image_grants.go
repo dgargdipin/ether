@@ -197,29 +197,46 @@ func (s *ImageGrantService) authorized(ctx context.Context, viewer *core.Viewer,
 	}
 
 	authCtx := frontend.WithoutArtworkMetadata(ctx)
-	if image.Subject == frontend.CollectionCardArtworkSubject {
+	collectionCard := image.Subject == frontend.CollectionCardArtworkSubject
+	if collectionCard {
 		authCtx = frontend.WithCollectionCardArtwork(authCtx)
 	}
 	if image.Kind != "" {
 		authCtx = frontend.WithArtworkKinds(authCtx, map[string]bool{image.Kind: true})
 	}
-	var images []frontend.Image
-	var complete bool
+	type itemArtworkResult struct {
+		images   []frontend.Image
+		complete bool
+	}
+	loadItemArtwork := func() (itemArtworkResult, error) {
+		var res itemArtworkResult
+		var err error
+		if scoped, ok := experience.(frontend.ItemArtwork); ok {
+			res.images, res.complete, err = scoped.ItemArtwork(authCtx, viewer, device, item)
+		} else {
+			var detail frontend.ItemDetail
+			detail, err = experience.Item(authCtx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: item})
+			res.images, res.complete = detail.Images, detail.ImagesAuthoritative
+		}
+		return res, err
+	}
+	var res itemArtworkResult
 	var err error
-	if scoped, ok := experience.(frontend.ItemArtwork); ok {
-		images, complete, err = scoped.ItemArtwork(authCtx, viewer, device, item)
+	if reqmemo.Active(ctx) {
+		memoKey := "image-grant-art:" + string(s.surface) + ":" + strconv.FormatInt(viewer.ID, 10) + ":" +
+			strconv.FormatInt(int64(item), 10) + ":" + device.Language + ":" + image.Kind + ":" +
+			strconv.FormatBool(collectionCard) + ":" + strconv.FormatBool(frontend.ArtworkRowsFrom(ctx) != nil)
+		res, err = reqmemo.Do(ctx, memoKey, loadItemArtwork)
 	} else {
-		var detail frontend.ItemDetail
-		detail, err = experience.Item(authCtx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: item})
-		images, complete = detail.Images, detail.ImagesAuthoritative
+		res, err = loadItemArtwork()
 	}
 	if err != nil {
 		return err
 	}
-	if !complete {
+	if !res.complete {
 		return core.ErrNotAvailable
 	}
-	for _, candidate := range images {
+	for _, candidate := range res.images {
 		if frontend.SameImage(candidate, image) {
 			return nil
 		}

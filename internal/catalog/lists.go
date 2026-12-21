@@ -86,34 +86,58 @@ func (c *Catalog) reloadSummaries(ctx context.Context, titles []core.Title) []co
 	if len(titles) == 0 {
 		return titles
 	}
+	_, gen := c.snapshotTimeAndGeneration(ctx)
+	minute := c.minuteBucket()
 	byKey := make(map[core.RatingKey]core.Title, len(titles))
-	const batch = 200
-	for chunk := range store.Chunks(titles, batch) {
-		part := chunk
-		args := make([]any, len(part))
-		for i := range part {
-			args[i] = int64(part[i].Key)
+	missing := make([]core.RatingKey, 0, len(titles))
+	seen := make(map[core.RatingKey]bool, len(titles))
+	for _, t := range titles {
+		if seen[t.Key] {
+			continue
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE key IN (`+placeholders(len(args))+`)`, args...)
-		if err != nil {
-			return c.reloadSummariesIndividually(ctx, titles)
+		seen[t.Key] = true
+		if cached, ok := c.snapshotTitle(ctx, t.Key, gen, minute); ok {
+			byKey[t.Key] = cached
+			continue
 		}
-		var found []core.Title
-		for rows.Next() {
-			st, err := scanTitle(rows)
+		missing = append(missing, t.Key)
+	}
+	if len(missing) > 0 {
+		const batch = 200
+		var hydrated []core.Title
+		for chunk := range store.Chunks(missing, batch) {
+			args := make([]any, len(chunk))
+			for i, key := range chunk {
+				args[i] = int64(key)
+			}
+			ph, bound := c.hydrationKeys(args)
+			rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+titleCols+` FROM catalog_titles WHERE key IN (`+ph+`)`, bound...)
 			if err != nil {
-				rows.Close()
 				return c.reloadSummariesIndividually(ctx, titles)
 			}
-			found = append(found, st.t)
+			var found []core.Title
+			for rows.Next() {
+				st, err := scanTitle(rows)
+				if err != nil {
+					rows.Close()
+					return c.reloadSummariesIndividually(ctx, titles)
+				}
+				found = append(found, st.t)
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil || c.hydrateSlice(ctx, found) != nil {
+				return c.reloadSummariesIndividually(ctx, titles)
+			}
+			for _, t := range found {
+				byKey[t.Key] = t
+				hydrated = append(hydrated, t)
+			}
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil || c.hydrateSlice(ctx, found) != nil {
-			return c.reloadSummariesIndividually(ctx, titles)
-		}
-		for _, t := range found {
-			byKey[t.Key] = t
+		if len(hydrated) > 0 {
+			if deferred, _ := ctx.Value(deferAiredCountsKey{}).(bool); !deferred {
+				c.rememberTitleSnapshots(ctx, gen, minute, hydrated)
+			}
 		}
 	}
 	out := make([]core.Title, 0, len(titles))

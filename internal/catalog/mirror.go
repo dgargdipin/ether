@@ -202,7 +202,7 @@ func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*Mirr
 			return err
 		}
 	}
-	rows, err = m.db.QueryContext(ctx, `SELECT c.key,c.person_tmdb,c.kind,COALESCE(p.imdb,'') FROM catalog_credits c JOIN catalog_titles t ON t.key=c.key LEFT JOIN catalog_people p ON p.person_tmdb=c.person_tmdb WHERE `+mirrorBrowsableWhere+in, lo, hi)
+	rows, err = m.db.QueryContext(ctx, `SELECT c.key,c.person_tmdb,c.kind FROM catalog_credits c JOIN catalog_titles t ON t.key=c.key WHERE `+mirrorBrowsableWhere+in, lo, hi)
 	if err != nil {
 		return err
 	}
@@ -210,8 +210,8 @@ func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*Mirr
 	for rows.Next() {
 		var key core.RatingKey
 		var pid int64
-		var kind, imdb string
-		if err := rows.Scan(&key, &pid, &kind, &imdb); err != nil {
+		var kind string
+		if err := rows.Scan(&key, &pid, &kind); err != nil {
 			return err
 		}
 		e, ok := byKey[key]
@@ -219,7 +219,7 @@ func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*Mirr
 			continue
 		}
 		t := &e.Title
-		p := core.Person{TMDB: pid, IMDB: imdb}
+		p := core.Person{TMDB: pid}
 		switch kind {
 		case "director":
 			t.Directors = append(t.Directors, p)

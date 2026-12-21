@@ -296,7 +296,8 @@ func (b *builder) browse(q core.BrowseQuery) []core.Title {
 				return items, nil
 			}
 		}
-		page, err := b.e.catalog.Browse(ctx, q)
+		rankCtx := core.WithRankingCandidates(ctx, &core.SearchCandidates{Facts: core.VisibilityFacts})
+		page, err := b.e.catalog.Browse(rankCtx, q)
 		if err == nil && key != "" && ok {
 			b.e.sharedBrowsePut(key, epoch, now, page.Items)
 		}
