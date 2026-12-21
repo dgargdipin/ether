@@ -826,3 +826,69 @@ func TestHomeSectionsFollowTheRowLook(t *testing.T) {
 		t.Fatalf("%s", w.Body.String())
 	}
 }
+
+func TestHomeSectionsContinueSpliceAvoidsFullColdRebuild(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 9}
+	ep1 := frontend.Title{Key: frontend.RatingKey(4000000000000001), Type: "episode", Title: "Episode 1"}
+	ep2 := frontend.Title{Key: frontend.RatingKey(4000000000000002), Type: "episode", Title: "Episode 2"}
+	movie := frontend.Title{Key: frontend.RatingKey(1000000000000001), Type: "movie", Title: "Trending Movie"}
+	currentCW := ep1
+	fullBuilds := 0
+	cwBuilds := 0
+	fresh := frontend.PageFreshness{Catalog: 1, Watch: 1, Libraries: 1}
+	exp := frontendtest.Experience{
+		RowsFunc: func(_ context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
+			if req.Purpose == frontend.RowContinue {
+				cwBuilds++
+				return []frontend.Row{{ID: "home.continue", Title: "Continue Watching", Purpose: frontend.RowContinue, Items: []frontend.Title{currentCW}}}, nil
+			}
+			fullBuilds++
+			return []frontend.Row{
+				{ID: "home.continue", Title: "Continue Watching", Purpose: frontend.RowContinue, Items: []frontend.Title{currentCW}},
+				{ID: "home.trending", Title: "Trending", Purpose: frontend.RowRecommendation, Items: []frontend.Title{movie}},
+			}, nil
+		},
+		UserDataFunc: func(context.Context, *frontend.Viewer, []frontend.RatingKey) (map[frontend.RatingKey]frontend.WatchStatus, error) {
+			return map[frontend.RatingKey]frontend.WatchStatus{}, nil
+		},
+	}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{
+		Identity:      frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }},
+		Experience:    exp,
+		PageFreshness: func() frontend.PageFreshness { return fresh },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	getHome := func() string {
+		r := httptest.NewRequest("GET", "/api/v2/home/sections", nil)
+		r.Header.Set("Authorization", "Bearer grant")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	// 1. Cold build populates both shelves.
+	body1 := getHome()
+	if !strings.Contains(body1, "Episode 1") || !strings.Contains(body1, "Trending Movie") || fullBuilds != 1 {
+		t.Fatalf("cold build unexpected: fullBuilds=%d body=%s", fullBuilds, body1)
+	}
+	// 2. Background Catalog bump must NOT bust cache key into a cold rebuild.
+	fresh.Catalog++
+	body2 := getHome()
+	if !strings.Contains(body2, "Episode 1") || fullBuilds != 1 {
+		t.Fatalf("catalog tick should hit cache: fullBuilds=%d", fullBuilds)
+	}
+	// 3. Watch-state change splices ONLY home.continue immediately!
+	currentCW = ep2
+	fresh.Watch++
+	body3 := getHome()
+	if !strings.Contains(body3, "Episode 2") || strings.Contains(body3, "Episode 1") || !strings.Contains(body3, "Trending Movie") {
+		t.Fatalf("splice failed: body=%s", body3)
+	}
+	if cwBuilds < 1 {
+		t.Fatalf("expected fast RowContinue splice, got cwBuilds=%d", cwBuilds)
+	}
+}

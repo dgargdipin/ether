@@ -56,7 +56,12 @@ func (i *instance) mutation(w http.ResponseWriter, r *http.Request) {
 		personalItemError(w, err)
 		return
 	}
-	i.dropViewerSections(v.ID)
+	switch r.PathValue("kind") {
+	case "watched", "not_interested":
+		i.markViewerContinueDirty(v.ID)
+	default:
+		i.dropViewerSections(v.ID)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 func (i *instance) progressUpdate(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +105,7 @@ func (i *instance) progressUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Played || body.Refresh {
-		i.dropViewerSections(v.ID)
+		i.markViewerContinueDirty(v.ID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

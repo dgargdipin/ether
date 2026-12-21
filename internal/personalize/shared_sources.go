@@ -22,7 +22,7 @@ import (
 // a rating cap or catalogue rules of their own always browses for
 // themselves.
 const (
-	sharedBrowseTTL = 15 * time.Minute
+	sharedBrowseTTL = 30 * time.Minute
 	sharedBrowseMax = 256
 )
 

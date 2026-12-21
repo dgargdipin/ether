@@ -421,8 +421,27 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cacheKey := siloSectionKey(v, freshness, policyGen, device(r), i.pathPrefix(r), r.URL.RequestURI())
+	watchStamp := siloSectionWatchStamp(freshness)
 	if !layout && rowID == "" {
 		if cached, hit, stale := i.cachedSectionsSWR(cacheKey); hit {
+			watchChanged := cached.continueDirty || cached.watchStamp != watchStamp
+			if watchChanged {
+				if placement == frontend.PlacementHome {
+					// Fast in-place splice: rebuild ONLY home.continue (~100ms) instead
+					// of throwing away all 15 shelves and eating a 6s cold rebuild.
+					if cwSections, _, cwPartial, cwOK, cwErr := i.buildSectionPageErr(r, v, credential, placement, native, view, limit, false, "home.continue"); cwErr == nil && cwOK {
+						spliced := spliceHomeContinueSection(cached.sections, cwSections)
+						raw, gz := encodeSectionPayload(spliced)
+						cached.sections = spliced
+						cached.rawJSON = raw
+						cached.gzipJSON = gz
+						if !cwPartial {
+							i.updateSectionsSplice(cacheKey, watchStamp, spliced, raw, gz)
+						}
+					}
+				}
+				stale = true
+			}
 			if stale && i.beginSectionRefresh(cacheKey) {
 				refreshReq := r.Clone(context.WithoutCancel(r.Context()))
 				go func() {
@@ -431,8 +450,12 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 					defer cancel()
 					bgReq := refreshReq.WithContext(bgCtx)
 					bgGen := i.sectionsGeneration(v.ID)
+					bgWatch := watchStamp
+					if i.host.PageFreshness != nil {
+						bgWatch = siloSectionWatchStamp(i.host.PageFreshness())
+					}
 					if sections, impressions, partial, ok := i.buildSectionPage(bgReq, v, credential, placement, native, view, limit, false, ""); ok && !partial {
-						i.storeSections(cacheKey, v.ID, bgGen, sections, impressions)
+						i.storeSections(cacheKey, v.ID, bgGen, bgWatch, sections, impressions)
 					}
 				}()
 			}
@@ -454,12 +477,16 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 				defer cancel()
 				bgReq := buildReq.WithContext(bgCtx)
 				bgGen := i.sectionsGeneration(v.ID)
+				bgWatch := watchStamp
+				if i.host.PageFreshness != nil {
+					bgWatch = siloSectionWatchStamp(i.host.PageFreshness())
+				}
 				sections, impressions, partial, ok, err := i.buildSectionPageErr(bgReq, v, credential, placement, native, view, limit, false, "")
 				var raw, gz []byte
 				if ok && err == nil {
 					raw, gz = encodeSectionPayload(sections)
 					if !partial {
-						i.storeSectionsEncoded(cacheKey, v.ID, bgGen, sections, impressions, raw, gz)
+						i.storeSectionsEncoded(cacheKey, v.ID, bgGen, bgWatch, sections, impressions, raw, gz)
 					}
 				}
 				fl.sections, fl.rawJSON, fl.gzipJSON, fl.impressions = sections, raw, gz, impressions
@@ -549,7 +576,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 	default:
 		raw, gz := encodeSectionPayload(sections)
 		if !partial {
-			i.storeSectionsEncoded(cacheKey, v.ID, gen, sections, impressions, raw, gz)
+			i.storeSectionsEncoded(cacheKey, v.ID, gen, watchStamp, sections, impressions, raw, gz)
 		}
 		if len(raw) > 0 {
 			writeJSONBytes(w, r, 200, raw, gz)
@@ -562,7 +589,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 
 const (
 	siloSectionTTL      = 5 * time.Minute
-	siloSectionStaleTTL = 30 * time.Minute
+	siloSectionStaleTTL = 2 * time.Hour
 )
 
 func (i *instance) buildSectionPage(r *http.Request, v *frontend.Viewer, credential string, placement frontend.Placement, native, view string, limit int, layout bool, rowID string) ([]any, []frontend.NeutralImpression, bool, bool) {
@@ -708,11 +735,68 @@ func (i *instance) renderProjectedSections(r *http.Request, v *frontend.Viewer, 
 }
 
 type siloSectionPage struct {
-	at          time.Time
-	sections    []any
-	rawJSON     []byte
-	gzipJSON    []byte
-	impressions []frontend.NeutralImpression
+	at            time.Time
+	watchStamp    frontend.PageFreshness
+	continueDirty bool
+	sections      []any
+	rawJSON       []byte
+	gzipJSON      []byte
+	impressions   []frontend.NeutralImpression
+}
+
+func siloSectionStructuralFreshness(f frontend.PageFreshness) frontend.PageFreshness {
+	// Keep structural/security inputs in the cache key (matching Vela's
+	// bootstrapFreshness). Background Catalog/Availability/KindSync ticks and
+	// per-viewer watch progress never bust the key into a cold 6s rebuild.
+	return frontend.PageFreshness{
+		Config: f.Config, Layout: f.Layout, Grants: f.Grants,
+		Accounts: f.Accounts, Safety: f.Safety, Libraries: f.Libraries,
+		Images: f.Images, Screens: f.Screens,
+	}
+}
+
+func siloSectionWatchStamp(f frontend.PageFreshness) frontend.PageFreshness {
+	return frontend.PageFreshness{
+		Watch: f.Watch, Favorite: f.Favorite, Hidden: f.Hidden, Listed: f.Listed,
+	}
+}
+
+func sectionMapID(sec any) string {
+	m, ok := sec.(map[string]any)
+	if !ok {
+		return ""
+	}
+	id, _ := m["id"].(string)
+	return id
+}
+
+func spliceHomeContinueSection(existing, freshContinue []any) []any {
+	var replacement any
+	for _, s := range freshContinue {
+		if sectionMapID(s) == "home.continue" {
+			replacement = s
+			break
+		}
+	}
+	if replacement == nil && len(freshContinue) > 0 {
+		replacement = freshContinue[0]
+	}
+	out := make([]any, 0, len(existing)+1)
+	replaced := false
+	for _, s := range existing {
+		if sectionMapID(s) == "home.continue" {
+			if replacement != nil && !replaced {
+				out = append(out, replacement)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, s)
+	}
+	if replacement != nil && !replaced {
+		out = append([]any{replacement}, out...)
+	}
+	return out
 }
 
 func encodeSectionPayload(sections []any) (raw, gz []byte) {
@@ -797,7 +881,7 @@ func siloSectionKey(v *frontend.Viewer, fresh frontend.PageFreshness, policyGen 
 		id = v.ID
 	}
 	return fmt.Sprintf("%d\n%v\n%d\n%s\n%s\n%s\n%s\n%s",
-		id, fresh, policyGen, dev.ID, dev.Language, dev.Platform, prefix, uri)
+		id, siloSectionStructuralFreshness(fresh), policyGen, dev.ID, dev.Language, dev.Platform, prefix, uri)
 }
 
 func (i *instance) cachedSections(key string) (siloSectionPage, bool) {
@@ -849,12 +933,12 @@ func (i *instance) endSectionRefresh(key string) {
 
 // storeSections keeps a page built from the viewer's state at generation
 // gen; a page built across one of the viewer's own changes is not kept.
-func (i *instance) storeSections(key string, viewerID int64, gen uint64, sections []any, impressions []frontend.NeutralImpression) {
+func (i *instance) storeSections(key string, viewerID int64, gen uint64, watchStamp frontend.PageFreshness, sections []any, impressions []frontend.NeutralImpression) {
 	raw, gz := encodeSectionPayload(sections)
-	i.storeSectionsEncoded(key, viewerID, gen, sections, impressions, raw, gz)
+	i.storeSectionsEncoded(key, viewerID, gen, watchStamp, sections, impressions, raw, gz)
 }
 
-func (i *instance) storeSectionsEncoded(key string, viewerID int64, gen uint64, sections []any, impressions []frontend.NeutralImpression, raw, gz []byte) {
+func (i *instance) storeSectionsEncoded(key string, viewerID int64, gen uint64, watchStamp frontend.PageFreshness, sections []any, impressions []frontend.NeutralImpression, raw, gz []byte) {
 	if i == nil {
 		return
 	}
@@ -881,7 +965,47 @@ func (i *instance) storeSectionsEncoded(key string, viewerID int64, gen uint64, 
 			delete(i.sectionsCache, oldest)
 		}
 	}
-	i.sectionsCache[key] = siloSectionPage{at: time.Now(), sections: sections, rawJSON: raw, gzipJSON: gz, impressions: impressions}
+	i.sectionsCache[key] = siloSectionPage{at: time.Now(), watchStamp: watchStamp, sections: sections, rawJSON: raw, gzipJSON: gz, impressions: impressions}
+}
+
+func (i *instance) updateSectionsSplice(key string, watchStamp frontend.PageFreshness, sections []any, raw, gz []byte) {
+	if i == nil {
+		return
+	}
+	i.sectionsMu.Lock()
+	defer i.sectionsMu.Unlock()
+	page, ok := i.sectionsCache[key]
+	if !ok {
+		return
+	}
+	page.watchStamp = watchStamp
+	page.continueDirty = false
+	page.sections = sections
+	page.rawJSON = raw
+	page.gzipJSON = gz
+	i.sectionsCache[key] = page
+}
+
+// markViewerContinueDirty marks one viewer's cached Home/Library section pages
+// as needing a fast home.continue splice + background SWR refresh, without
+// discarding the other 14 cached shelves.
+func (i *instance) markViewerContinueDirty(viewerID int64) {
+	if i == nil {
+		return
+	}
+	prefix := strconv.FormatInt(viewerID, 10) + "\n"
+	i.sectionsMu.Lock()
+	defer i.sectionsMu.Unlock()
+	if i.sectionsGen == nil {
+		i.sectionsGen = map[int64]uint64{}
+	}
+	i.sectionsGen[viewerID]++
+	for k, page := range i.sectionsCache {
+		if strings.HasPrefix(k, prefix) {
+			page.continueDirty = true
+			i.sectionsCache[k] = page
+		}
+	}
 }
 
 func (i *instance) sectionsGeneration(viewerID int64) uint64 {
