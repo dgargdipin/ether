@@ -1,18 +1,68 @@
 package silo
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/support"
 )
+
+var siloGzipPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+func wantsGzip(r *http.Request) bool {
+	return r != nil && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+}
+
+func compressGzip(raw []byte) []byte {
+	var buf bytes.Buffer
+	buf.Grow(len(raw) / 4)
+	gz := siloGzipPool.Get().(*gzip.Writer)
+	gz.Reset(&buf)
+	_, err := gz.Write(raw)
+	closeErr := gz.Close()
+	gz.Reset(io.Discard)
+	siloGzipPool.Put(gz)
+	if err != nil || closeErr != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func writeJSONBytes(w http.ResponseWriter, r *http.Request, status int, raw, gz []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if wantsGzip(r) && len(raw) >= 2048 {
+		if len(gz) == 0 {
+			gz = compressGzip(raw)
+		}
+		if len(gz) > 0 && len(gz) < len(raw) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Vary", "Accept-Encoding")
+			w.WriteHeader(status)
+			_, _ = w.Write(gz)
+			return
+		}
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
 
 // reply encodes before writing the status, so an unencodable value is a 500,
 // never an empty 200.

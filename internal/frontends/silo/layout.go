@@ -156,6 +156,14 @@ func selectSection(sections []projectedSection, id string) []projectedSection {
 // readProjectedSections preserves the original row and completeness flags after
 // assigning the same section IDs used by the layout and section endpoints.
 func (i *instance) readProjectedSections(r *http.Request, v *frontend.Viewer, placement frontend.Placement, native string, limit int, id string) ([]projectedSection, bool, error) {
+	if placement == frontend.PlacementHome && native == "" && id == "home.continue" {
+		rows, err := i.snapshotRows(r, frontend.RowRequest{Viewer: v, Device: device(r), Placement: frontend.PlacementHome, Purpose: frontend.RowContinue, Limit: limit})
+		if err != nil {
+			return nil, false, err
+		}
+		projected := projectSections(rows, false, rowtext.Locale(device(r).Language))
+		return selectSection(projected, id), false, nil
+	}
 	rows, partial, err := i.sectionRows(r, v, placement, native, limit)
 	if err != nil {
 		return nil, partial, err

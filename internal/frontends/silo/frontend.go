@@ -111,8 +111,10 @@ type instance struct {
 	version string
 	router  *route.Router
 
-	sectionsMu    sync.Mutex
-	sectionsCache map[string]siloSectionPage
+	sectionsMu      sync.Mutex
+	sectionsCache   map[string]siloSectionPage
+	sectionsRefresh map[string]bool
+	sectionsFlights map[string]*siloSectionFlight
 	// sectionsGen counts each viewer's own changes (dropViewerSections).
 	sectionsGen map[int64]uint64
 

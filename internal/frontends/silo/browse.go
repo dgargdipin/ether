@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/libpath"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 func notFound(w http.ResponseWriter) {
@@ -420,11 +422,73 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 	}
 	cacheKey := siloSectionKey(v, freshness, policyGen, device(r), i.pathPrefix(r), r.URL.RequestURI())
 	if !layout && rowID == "" {
-		if cached, ok := i.cachedSections(cacheKey); ok {
-			reply(w, 200, map[string]any{"sections": cached.sections})
+		if cached, hit, stale := i.cachedSectionsSWR(cacheKey); hit {
+			if stale && i.beginSectionRefresh(cacheKey) {
+				refreshReq := r.Clone(context.WithoutCancel(r.Context()))
+				go func() {
+					defer i.endSectionRefresh(cacheKey)
+					bgCtx, cancel := context.WithTimeout(reqmemo.With(frontend.WithRequestMemo(refreshReq.Context())), 25*time.Second)
+					defer cancel()
+					bgReq := refreshReq.WithContext(bgCtx)
+					bgGen := i.sectionsGeneration(v.ID)
+					if sections, impressions, partial, ok := i.buildSectionPage(bgReq, v, credential, placement, native, view, limit, false, ""); ok && !partial {
+						i.storeSections(cacheKey, v.ID, bgGen, sections, impressions)
+					}
+				}()
+			}
+			if len(cached.rawJSON) > 0 {
+				writeJSONBytes(w, r, 200, cached.rawJSON, cached.gzipJSON)
+			} else {
+				reply(w, 200, map[string]any{"sections": cached.sections})
+			}
 			i.recordDeliveredRows(v, cached.impressions)
 			return
 		}
+		// Coalesce concurrent or retried cold builds for the same page key so
+		// a client retry joins the in-flight build instead of restarting it.
+		fl, leader := i.joinSectionFlight(cacheKey)
+		if leader {
+			go func() {
+				buildReq := r.Clone(context.WithoutCancel(r.Context()))
+				bgCtx, cancel := context.WithTimeout(reqmemo.With(frontend.WithRequestMemo(buildReq.Context())), 25*time.Second)
+				defer cancel()
+				bgReq := buildReq.WithContext(bgCtx)
+				bgGen := i.sectionsGeneration(v.ID)
+				sections, impressions, partial, ok, err := i.buildSectionPageErr(bgReq, v, credential, placement, native, view, limit, false, "")
+				var raw, gz []byte
+				if ok && err == nil {
+					raw, gz = encodeSectionPayload(sections)
+					if !partial {
+						i.storeSectionsEncoded(cacheKey, v.ID, bgGen, sections, impressions, raw, gz)
+					}
+				}
+				fl.sections, fl.rawJSON, fl.gzipJSON, fl.impressions = sections, raw, gz, impressions
+				fl.ok, fl.err = ok, err
+				i.finishSectionFlight(cacheKey, fl)
+			}()
+		}
+		select {
+		case <-fl.done:
+		case <-r.Context().Done():
+			sectionReadError(w, r.Context().Err())
+			return
+		}
+		if fl.err != nil {
+			i.logSectionError("rows", placement, native, "", fl.err)
+			sectionReadError(w, fl.err)
+			return
+		}
+		if !fl.ok {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+		if len(fl.rawJSON) > 0 {
+			writeJSONBytes(w, r, 200, fl.rawJSON, fl.gzipJSON)
+		} else {
+			reply(w, 200, map[string]any{"sections": fl.sections})
+		}
+		i.recordDeliveredRows(v, fl.impressions)
+		return
 	}
 	gen := i.sectionsGeneration(v.ID)
 	fetchLimit := 0
@@ -457,6 +521,107 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		}
 		projected = projected[:min(include, len(projected))]
 	}
+	sections, impressions, buildPartial, ok := i.renderProjectedSections(r, v, credential, placement, native, view, limit, layout, rowID, projected, views)
+	if !ok {
+		http.Error(w, "Unavailable", 503)
+		return
+	}
+	if buildPartial {
+		partial = true
+	}
+	switch {
+	case layout:
+		body := map[string]any{"sections": entries}
+		if view == "" {
+			body["included_sections"] = sections
+		}
+		reply(w, 200, body)
+	case rowID != "":
+		if len(sections) == 0 {
+			if partial {
+				http.Error(w, "Unavailable", 503)
+			} else {
+				notFound(w)
+			}
+			return
+		}
+		reply(w, 200, sections[0])
+	default:
+		raw, gz := encodeSectionPayload(sections)
+		if !partial {
+			i.storeSectionsEncoded(cacheKey, v.ID, gen, sections, impressions, raw, gz)
+		}
+		if len(raw) > 0 {
+			writeJSONBytes(w, r, 200, raw, gz)
+		} else {
+			reply(w, 200, map[string]any{"sections": sections})
+		}
+	}
+	i.recordDeliveredRows(v, impressions)
+}
+
+const (
+	siloSectionTTL      = 5 * time.Minute
+	siloSectionStaleTTL = 30 * time.Minute
+)
+
+func (i *instance) buildSectionPage(r *http.Request, v *frontend.Viewer, credential string, placement frontend.Placement, native, view string, limit int, layout bool, rowID string) ([]any, []frontend.NeutralImpression, bool, bool) {
+	sections, impressions, partial, ok, err := i.buildSectionPageErr(r, v, credential, placement, native, view, limit, layout, rowID)
+	return sections, impressions, partial, ok && err == nil
+}
+
+func (i *instance) buildSectionPageErr(r *http.Request, v *frontend.Viewer, credential string, placement frontend.Placement, native, view string, limit int, layout bool, rowID string) ([]any, []frontend.NeutralImpression, bool, bool, error) {
+	fetchLimit := 0
+	if !layout && rowID == "" {
+		fetchLimit = limit
+	}
+	projected, partial, err := i.readProjectedSections(r, v, placement, native, fetchLimit, rowID)
+	if err != nil {
+		return nil, nil, true, false, err
+	}
+	projected, views, viewsFailed := i.filterProjectedSections(r.Context(), v, projected)
+	if viewsFailed {
+		partial = true
+	}
+	sections, impressions, buildPartial, ok := i.renderProjectedSections(r, v, credential, placement, native, view, limit, layout, rowID, projected, views)
+	return sections, impressions, partial || buildPartial, ok, nil
+}
+
+type siloSectionFlight struct {
+	done        chan struct{}
+	sections    []any
+	rawJSON     []byte
+	gzipJSON    []byte
+	impressions []frontend.NeutralImpression
+	ok          bool
+	err         error
+}
+
+func (i *instance) joinSectionFlight(key string) (*siloSectionFlight, bool) {
+	i.sectionsMu.Lock()
+	defer i.sectionsMu.Unlock()
+	if i.sectionsFlights == nil {
+		i.sectionsFlights = map[string]*siloSectionFlight{}
+	}
+	if existing, ok := i.sectionsFlights[key]; ok {
+		return existing, false
+	}
+	fl := &siloSectionFlight{done: make(chan struct{})}
+	i.sectionsFlights[key] = fl
+	return fl, true
+}
+
+func (i *instance) finishSectionFlight(key string, fl *siloSectionFlight) {
+	i.sectionsMu.Lock()
+	if i.sectionsFlights[key] == fl {
+		delete(i.sectionsFlights, key)
+	}
+	i.sectionsMu.Unlock()
+	close(fl.done)
+}
+
+func (i *instance) renderProjectedSections(r *http.Request, v *frontend.Viewer, credential string, placement frontend.Placement, native, view string, limit int, layout bool, rowID string, projected []projectedSection, views []frontend.View) ([]any, []frontend.NeutralImpression, bool, bool) {
+	partial := false
 	for n := range projected {
 		section := &projected[n]
 		if limit > 0 && !section.collection {
@@ -513,8 +678,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		}
 		if e != nil {
 			if r.Context().Err() != nil {
-				http.Error(w, "Unavailable", 503)
-				return
+				return nil, nil, true, false
 			}
 			// One row that cannot be built must not take the whole page
 			// down: the home still opens with the rows that did build.
@@ -540,38 +704,27 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		}
 		sections = append(sections, section)
 	}
-	switch {
-	case layout:
-		body := map[string]any{"sections": entries}
-		if view == "" {
-			body["included_sections"] = sections
-		}
-		reply(w, 200, body)
-	case rowID != "":
-		if len(sections) == 0 {
-			if partial {
-				http.Error(w, "Unavailable", 503)
-			} else {
-				notFound(w)
-			}
-			return
-		}
-		reply(w, 200, sections[0])
-	default:
-		if !partial {
-			i.storeSections(cacheKey, v.ID, gen, sections, impressions)
-		}
-		reply(w, 200, map[string]any{"sections": sections})
-	}
-	i.recordDeliveredRows(v, impressions)
+	return sections, impressions, partial, true
 }
-
-const siloSectionTTL = 5 * time.Minute
 
 type siloSectionPage struct {
 	at          time.Time
 	sections    []any
+	rawJSON     []byte
+	gzipJSON    []byte
 	impressions []frontend.NeutralImpression
+}
+
+func encodeSectionPayload(sections []any) (raw, gz []byte) {
+	b, err := json.Marshal(map[string]any{"sections": sections})
+	if err != nil {
+		return nil, nil
+	}
+	raw = append(b, '\n')
+	if len(raw) >= 2048 {
+		gz = compressGzip(raw)
+	}
+	return raw, gz
 }
 
 func validLiveChannelEntry(entry frontend.RowEntry) bool {
@@ -648,21 +801,60 @@ func siloSectionKey(v *frontend.Viewer, fresh frontend.PageFreshness, policyGen 
 }
 
 func (i *instance) cachedSections(key string) (siloSectionPage, bool) {
+	page, hit, stale := i.cachedSectionsSWR(key)
+	return page, hit && !stale
+}
+
+func (i *instance) cachedSectionsSWR(key string) (siloSectionPage, bool, bool) {
 	if i == nil {
-		return siloSectionPage{}, false
+		return siloSectionPage{}, false, false
 	}
 	i.sectionsMu.Lock()
 	defer i.sectionsMu.Unlock()
 	page, ok := i.sectionsCache[key]
-	if !ok || time.Since(page.at) >= siloSectionTTL {
-		return siloSectionPage{}, false
+	if !ok {
+		return siloSectionPage{}, false, false
 	}
-	return page, true
+	age := time.Since(page.at)
+	if age >= siloSectionStaleTTL {
+		return siloSectionPage{}, false, false
+	}
+	return page, true, age >= siloSectionTTL
+}
+
+func (i *instance) beginSectionRefresh(key string) bool {
+	if i == nil {
+		return false
+	}
+	i.sectionsMu.Lock()
+	defer i.sectionsMu.Unlock()
+	if i.sectionsRefresh == nil {
+		i.sectionsRefresh = map[string]bool{}
+	}
+	if i.sectionsRefresh[key] {
+		return false
+	}
+	i.sectionsRefresh[key] = true
+	return true
+}
+
+func (i *instance) endSectionRefresh(key string) {
+	if i == nil {
+		return
+	}
+	i.sectionsMu.Lock()
+	delete(i.sectionsRefresh, key)
+	i.sectionsMu.Unlock()
 }
 
 // storeSections keeps a page built from the viewer's state at generation
 // gen; a page built across one of the viewer's own changes is not kept.
 func (i *instance) storeSections(key string, viewerID int64, gen uint64, sections []any, impressions []frontend.NeutralImpression) {
+	raw, gz := encodeSectionPayload(sections)
+	i.storeSectionsEncoded(key, viewerID, gen, sections, impressions, raw, gz)
+}
+
+func (i *instance) storeSectionsEncoded(key string, viewerID int64, gen uint64, sections []any, impressions []frontend.NeutralImpression, raw, gz []byte) {
 	if i == nil {
 		return
 	}
@@ -679,7 +871,7 @@ func (i *instance) storeSections(key string, viewerID int64, gen uint64, section
 	if len(i.sectionsCache) >= siloSectionPages {
 		oldest, at := "", time.Time{}
 		for k, page := range i.sectionsCache {
-			if time.Since(page.at) >= siloSectionTTL {
+			if time.Since(page.at) >= siloSectionStaleTTL {
 				delete(i.sectionsCache, k)
 			} else if oldest == "" || page.at.Before(at) {
 				oldest, at = k, page.at
@@ -689,7 +881,7 @@ func (i *instance) storeSections(key string, viewerID int64, gen uint64, section
 			delete(i.sectionsCache, oldest)
 		}
 	}
-	i.sectionsCache[key] = siloSectionPage{at: time.Now(), sections: sections, impressions: impressions}
+	i.sectionsCache[key] = siloSectionPage{at: time.Now(), sections: sections, rawJSON: raw, gzipJSON: gz, impressions: impressions}
 }
 
 func (i *instance) sectionsGeneration(viewerID int64) uint64 {
@@ -722,6 +914,11 @@ func (i *instance) dropViewerSections(viewerID int64) {
 	for k := range i.sectionsCache {
 		if strings.HasPrefix(k, prefix) {
 			delete(i.sectionsCache, k)
+		}
+	}
+	for k := range i.sectionsFlights {
+		if strings.HasPrefix(k, prefix) {
+			delete(i.sectionsFlights, k)
 		}
 	}
 }

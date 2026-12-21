@@ -99,7 +99,7 @@ func (i *instance) progressUpdate(w http.ResponseWriter, r *http.Request) {
 		personalItemError(w, err)
 		return
 	}
-	if body.Played || body.Refresh || body.PositionSeconds >= 30 {
+	if body.Played || body.Refresh {
 		i.dropViewerSections(v.ID)
 	}
 	w.WriteHeader(http.StatusNoContent)

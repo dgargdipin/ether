@@ -209,6 +209,11 @@ func (i *instance) detailArtwork(r *http.Request, viewer *frontend.Viewer, crede
 		if watch && (img.Kind == frontend.ImageLogo || out[field] != nil) {
 			continue
 		}
+		// Only the first poster and first logo are published on the detail
+		// payload; avoid signing discarded variants.
+		if img.Kind != frontend.ImageBackdrop && out[field] != nil {
+			continue
+		}
 		token, err := i.host.ImageGrants.Issue(r.Context(), frontend.ImageGrantRequest{Credential: credential, Device: device(r), Item: key, Image: img})
 		if err != nil {
 			continue
