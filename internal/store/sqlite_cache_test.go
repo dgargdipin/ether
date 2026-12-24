@@ -44,3 +44,20 @@ func TestSQLiteMmapScalesWithDatabase(t *testing.T) {
 		t.Fatalf("huge database mmap %d, want cap %d", got, sqliteMmapCap)
 	}
 }
+
+func TestSQLiteMmapBoundedByContainerMemory(t *testing.T) {
+	// A 1 GiB database inside a 1.5 GiB container must not mmap 1.5 GiB and
+	// force Go's anonymous heap into swap.
+	const dbSize = 1 << 30
+	const container = 1536 << 20
+	got := sqliteMmapBytesFor(dbSize, container)
+	want := int64(container / sqliteMmapHostShare) // 256 MiB
+	if got != want {
+		t.Fatalf("constrained mmap = %d, want %d", got, want)
+	}
+	// Larger hosts (>4 GiB) retain full file+headroom scaling.
+	bigHost := sqliteMmapBytesFor(dbSize, 16<<30)
+	if bigHost != dbSize+dbSize/2 {
+		t.Fatalf("large-host mmap = %d, want %d", bigHost, dbSize+dbSize/2)
+	}
+}

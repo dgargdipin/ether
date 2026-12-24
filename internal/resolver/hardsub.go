@@ -79,12 +79,28 @@ func (s *Service) subtitleVerdicts(ctx context.Context, ids []string) map[string
 	}
 	slices.Sort(missing)
 	missing = slices.Compact(missing)
+	sqlite := store.DialectOf(s.db) != store.Postgres
 	for batch := range store.Chunks(missing, 500) {
-		args := make([]any, len(batch))
-		for n, id := range batch {
-			args[n] = id
+		var rows interface {
+			Next() bool
+			Scan(...any) error
+			Err() error
+			Close() error
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT release_id,burned FROM resolver_hardsub WHERE release_id IN (`+store.Placeholders(len(batch))+`)`, args...)
+		var err error
+		if sqlite && len(batch) > 1 {
+			encoded, merr := json.Marshal(batch)
+			if merr != nil {
+				continue
+			}
+			rows, err = s.db.QueryContext(ctx, `SELECT release_id,burned FROM resolver_hardsub WHERE release_id IN (SELECT value FROM json_each(?))`, string(encoded))
+		} else {
+			args := make([]any, len(batch))
+			for n, id := range batch {
+				args[n] = id
+			}
+			rows, err = s.db.QueryContext(ctx, `SELECT release_id,burned FROM resolver_hardsub WHERE release_id IN (`+store.Placeholders(len(batch))+`)`, args...)
+		}
 		if err != nil {
 			continue
 		}

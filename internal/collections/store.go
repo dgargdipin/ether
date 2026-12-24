@@ -638,47 +638,122 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 			}
 		}
 	}
+	type prevMember struct {
+		key    int64
+		shared int
+	}
+	var preHash string
+	var preLoaded bool
+	var preMembers map[int]prevMember
+	if err := s.db.QueryRowContext(ctx, `SELECT build_hash FROM collections_specs WHERE id=? AND spec_json=?`, id, expected).Scan(&preHash); err == nil && preHash != "" && preHash != hash {
+		// Preload current membership on a read connection before acquiring the
+		// single SQLite writer so changed builds only write modified positions.
+		if rows, qerr := s.db.QueryContext(ctx, `SELECT pos,key,shared FROM collections_members WHERE spec_id=?`, id); qerr == nil {
+			preMembers = make(map[int]prevMember)
+			for rows.Next() {
+				var pos int
+				var pm prevMember
+				if rows.Scan(&pos, &pm.key, &pm.shared) == nil {
+					preMembers[pos] = pm
+				}
+			}
+			if rows.Err() == nil {
+				preLoaded = true
+			}
+			rows.Close()
+		}
+	}
+	releaseBG, err := store.BackgroundWrite(ctx, s.db)
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	defer releaseBG()
 	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 	if err != nil {
 		return time.Time{}, nil, err
 	}
 	defer finish()
-	q := `UPDATE collections_specs SET build_hash=build_hash`
-	var args []any
-	if resolved != expected {
-		q = `UPDATE collections_specs SET ` + specDocumentColumns
-		args = specDocumentArgs(resolved)
-	}
-	q += ` WHERE id=? AND spec_json=?`
+	var existingHash string
+	var existingChangedAt int64
+	checkQ := `SELECT build_hash, changed_at FROM collections_specs WHERE id=? AND spec_json=?`
 	if incomplete {
-		// The row can acquire a build after it was read, including on another
-		// node. Check before changing the spec, member rows or report.
-		q += ` AND last_built_at=0`
+		checkQ += ` AND last_built_at=0`
 	}
-	result, err := tx.ExecContext(ctx, q, append(args, id, expected)...)
-	if err != nil {
-		return time.Time{}, nil, err
-	}
-	if n, err := result.RowsAffected(); err != nil {
-		return time.Time{}, nil, err
-	} else if n != 1 {
-		if incomplete {
-			return time.Time{}, nil, errIncompleteBuild
+	if err := tx.QueryRowContext(ctx, checkQ, id, expected).Scan(&existingHash, &existingChangedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			if incomplete {
+				return time.Time{}, nil, errIncompleteBuild
+			}
+			return time.Time{}, nil, errBuildSuperseded
 		}
-		return time.Time{}, nil, errBuildSuperseded
+		return time.Time{}, nil, err
+	}
+	// Fast path: unchanged membership & spec with no plugin pick side-effects.
+	// Avoid rewriting thousands of identical collections_members rows under
+	// the single SQLite writer lock.
+	if existingHash != "" && existingHash == hash && resolved == expected && len(pluginIDs) == 0 && !incomplete {
+		var changedAt int64
+		if err := tx.QueryRowContext(ctx, `UPDATE collections_specs SET last_built_at=?, item_count=?, warnings_json=? WHERE id=? RETURNING changed_at`,
+			at.Unix(), itemCount, string(wj), id).Scan(&changedAt); err != nil {
+			return time.Time{}, nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return time.Time{}, nil, err
+		}
+		s.forgetRowMemo(ctx)
+		return unixStamp(changedAt), nil, nil
+	}
+	if resolved != expected {
+		q := `UPDATE collections_specs SET ` + specDocumentColumns + ` WHERE id=? AND spec_json=?`
+		args := specDocumentArgs(resolved)
+		if incomplete {
+			q += ` AND last_built_at=0`
+		}
+		result, err := tx.ExecContext(ctx, q, append(args, id, expected)...)
+		if err != nil {
+			return time.Time{}, nil, err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return time.Time{}, nil, err
+		} else if n != 1 {
+			if incomplete {
+				return time.Time{}, nil, errIncompleteBuild
+			}
+			return time.Time{}, nil, errBuildSuperseded
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=? AND (pos<0 OR pos>=?)`, id, len(keys)); err != nil {
 		return time.Time{}, nil, err
 	}
+	useDiff := preLoaded && existingHash == preHash
+	type memberRow struct {
+		pos    int
+		key    int64
+		shared int
+	}
+	const memberBatch = 50
+	pending := make([]memberRow, 0, memberBatch)
+	flushMembers := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO collections_members(spec_id,pos,key,shared) VALUES `)
+		args := make([]any, 0, len(pending)*4)
+		for idx, m := range pending {
+			if idx > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`(?,?,?,?)`)
+			args = append(args, id, m.pos, m.key, m.shared)
+		}
+		sb.WriteString(` ON CONFLICT(spec_id,pos) DO UPDATE SET key=excluded.key,shared=excluded.shared WHERE collections_members.key<>excluded.key OR collections_members.shared<>excluded.shared`)
+		_, err := tx.ExecContext(ctx, sb.String(), args...)
+		pending = pending[:0]
+		return err
+	}
 	// Keep identical positions intact. Deleting and reinserting them would
 	// invalidate every policy snapshot on each scheduled refresh.
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO collections_members(spec_id,pos,key,shared) VALUES(?,?,?,?)
-		ON CONFLICT(spec_id,pos) DO UPDATE SET key=excluded.key,shared=excluded.shared
-		WHERE collections_members.key<>excluded.key OR collections_members.shared<>excluded.shared`)
-	if err != nil {
-		return time.Time{}, nil, err
-	}
-	defer stmt.Close()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_plugin_members WHERE spec_id=?`, id); err != nil {
 		return time.Time{}, nil, err
 	}
@@ -690,8 +765,16 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 	}
 	for i, k := range keys {
 		shared := store.BoolInt(!unshared[k])
-		if _, err := stmt.ExecContext(ctx, id, i, int64(k), shared); err != nil {
-			return time.Time{}, nil, err
+		kv := int64(k)
+		if !useDiff {
+			pending = append(pending, memberRow{pos: i, key: kv, shared: shared})
+		} else if pm, ok := preMembers[i]; !ok || pm.key != kv || pm.shared != shared {
+			pending = append(pending, memberRow{pos: i, key: kv, shared: shared})
+		}
+		if len(pending) >= memberBatch {
+			if err := flushMembers(); err != nil {
+				return time.Time{}, nil, err
+			}
 		}
 		if pid, ok := pluginIDs[k]; ok {
 			ref := string(pid.ItemRef)
@@ -719,6 +802,9 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 				return time.Time{}, nil, err
 			}
 		}
+	}
+	if err := flushMembers(); err != nil {
+		return time.Time{}, nil, err
 	}
 	if len(partPositions) > 0 {
 		if _, err := tx.ExecContext(ctx, `WITH ranked AS (

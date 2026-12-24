@@ -33,8 +33,15 @@ const (
 	sqliteCacheBudgetShare = 8 // one eighth
 	// sqliteMmapFloor preserves the previous fixed map for a small or
 	// new database; the cap bounds virtual address space, not memory.
-	sqliteMmapFloor = 256 << 20
-	sqliteMmapCap   = 16 << 30
+	sqliteMmapFloor      = 256 << 20
+	sqliteMmapSmallFloor = 64 << 20
+	sqliteMmapCap        = 16 << 30
+	// On constrained hosts/containers (effective <= 4 GiB), mmap pages share
+	// the tight cgroup memory ceiling with Go's heap and SQLite's page cache.
+	// Capping mmap_size at effective/6 prevents a multi-hundred-MiB DB file
+	// from thrashing anonymous memory into swap.
+	sqliteMmapConstrainedHost = 4 << 30
+	sqliteMmapHostShare       = 6
 )
 
 // sqliteCacheKiB is the per-connection cache_size magnitude in KiB (the
@@ -57,8 +64,16 @@ func sqliteCacheKiB(effective uint64) int64 {
 // and never so large that a 32-bit address space cannot hold it beside
 // everything else.
 func sqliteMmapBytes(dbBytes int64) int64 {
+	return sqliteMmapBytesFor(dbBytes, 0)
+}
+
+func sqliteMmapBytesFor(dbBytes int64, effective uint64) int64 {
 	mmap := dbBytes + dbBytes/2
 	mmap = max(mmap, sqliteMmapFloor)
+	if effective > 0 && effective <= sqliteMmapConstrainedHost {
+		hostCap := max(int64(effective/sqliteMmapHostShare), sqliteMmapSmallFloor)
+		mmap = min(mmap, hostCap)
+	}
 	mmap = min(mmap, sqliteMmapCap)
 	if strconv.IntSize == 32 {
 		mmap = min(mmap, sqliteMmapFloor)
@@ -74,5 +89,6 @@ func sqliteCachePragmas(path string) (cacheKiB, mmapBytes int64) {
 		dbBytes = st.Size()
 	}
 	capacity := hoststat.ResolveMemoryCapacity("", hoststat.PhysicalMemory())
-	return sqliteCacheKiB(capacity.Effective()), sqliteMmapBytes(dbBytes)
+	eff := capacity.Effective()
+	return sqliteCacheKiB(eff), sqliteMmapBytesFor(dbBytes, eff)
 }
