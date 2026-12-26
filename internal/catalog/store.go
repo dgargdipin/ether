@@ -675,6 +675,28 @@ func (c *Catalog) readTitleFactRowsAt(ctx context.Context, now time.Time, items 
 	const sqliteTitles = sqliteKeys + ` CROSS JOIN catalog_titles t NOT INDEXED ON t.key=r.key`
 	episodeAir := set&factEpisodeAirLoaded == 0
 	added := set&factAirAdded != 0
+	if episodeAir || added {
+		var hasEpisode, hasContainer bool
+		for _, arg := range keys {
+			if indices := idx[core.RatingKey(arg.(int64))]; len(indices) > 0 {
+				switch items[indices[0]].Type {
+				case core.TypeEpisode:
+					hasEpisode = true
+				case core.TypeShow, core.TypeSeason:
+					hasContainer = true
+				}
+				if hasEpisode && hasContainer {
+					break
+				}
+			}
+		}
+		if !hasEpisode {
+			episodeAir = false
+		}
+		if !hasContainer {
+			added = false
+		}
+	}
 	if !pg && episodeAir && added {
 		// A full hydration needs both projections, on disjoint title
 		// types. Reuse the title lookup and evaluate only its projection.

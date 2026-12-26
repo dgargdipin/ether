@@ -6,6 +6,8 @@ import (
 	"image"
 	"image/color"
 	"strconv"
+
+	"golang.org/x/image/draw"
 )
 
 var ErrDimensions = errors.New("invalid image dimensions")
@@ -31,12 +33,7 @@ func Resize(src image.Image, width, height int) (*image.NRGBA, error) {
 		return nil, ErrDimensions
 	}
 	out := image.NewNRGBA(image.Rect(0, 0, width, height))
-	b := src.Bounds()
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			out.Set(x, y, src.At(b.Min.X+x*b.Dx()/width, b.Min.Y+y*b.Dy()/height))
-		}
-	}
+	draw.NearestNeighbor.Scale(out, out.Bounds(), src, src.Bounds(), draw.Src, nil)
 	return out, nil
 }
 

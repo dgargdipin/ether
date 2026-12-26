@@ -1492,8 +1492,6 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				// Force fresh lookup from Editions rather than reusing cached cold placeholders.
 				d.Versions = nil
 			}
-		} else {
-			frontend.RefillDetailSearch(i.host.Editions, i.host.DetailBursts(&i.detailBursts), v.ID, dev.ID, d.Title)
 		}
 		if warmer, ok := i.host.Sessions.(frontend.DetailWarmer); ok && e == nil {
 			// The broker warms with this device's last declared play caps,

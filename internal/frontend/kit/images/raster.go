@@ -11,6 +11,8 @@ import (
 	"image/png"
 	"math"
 	"mime"
+	"runtime"
+	"sync"
 
 	"github.com/HugoSmits86/nativewebp"
 	_ "golang.org/x/image/bmp"
@@ -23,6 +25,30 @@ const (
 	maxRasterPixels = 40_000_000
 	maxRasterEdge   = 4000
 )
+
+var (
+	rasterSemOnce sync.Once
+	rasterSem     chan struct{}
+)
+
+// acquireRasterSlot bounds concurrent full-image decode/resize/encode work so
+// parallel 4K progressive JPEG backdrops cannot spike transient heap and trigger
+// cgroup reclaim stalls on small hosts. Cache hits never acquire a slot.
+func acquireRasterSlot(ctx context.Context) (func(), error) {
+	rasterSemOnce.Do(func() {
+		limit := 1
+		if n := runtime.GOMAXPROCS(0); n > 2 {
+			limit = max(2, n/2)
+		}
+		rasterSem = make(chan struct{}, limit)
+	})
+	select {
+	case rasterSem <- struct{}{}:
+		return func() { <-rasterSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 type rasterFitKey struct{}
 
@@ -123,7 +149,12 @@ func RasterVariant(ctx context.Context, cache VariantCache, data []byte, content
 	var out []byte
 	var outType string
 	if err == nil {
-		render := func(context.Context) ([]byte, string, error) {
+		render := func(rctx context.Context) ([]byte, string, error) {
+			release, semErr := acquireRasterSlot(rctx)
+			if semErr != nil {
+				return nil, "", semErr
+			}
+			defer release()
 			return transformRaster(data, plan)
 		}
 		if cache == nil {
